@@ -4,7 +4,7 @@ import { careOf } from './care.js';
 import { ago, at, banner, button, card, empty, field, h, lines, many, meter, number, open, pill, ram, say, sure, table, tile } from './kit.js';
 
 const STEPS = { waiting: 'Waiting for the server', pulling: 'Getting the image', starting: 'Starting', checking: 'Checking that it works' };
-const ALLOW = 'sudo vuedeck-helper allow errors logs restart publish';
+const ALLOW = 'sudo burgut-helper allow errors logs restart publish';
 const working = (a) => Object.hasOwn(STEPS, a.last.state);
 const appPill = (a) => (working(a) ? pill(STEPS[a.last.state], 'blu') : a.live === null ? pill('Not online', 'red', 'bad') : a.silent ? pill('Server is silent', 'red', 'bad') : !a.copies ? pill('Paused')
   : a.works >= a.copies ? pill('Online', 'grn', 'ok') : a.works ? pill(`${a.works} of ${a.copies} copies work`, 'amb', 'warn') : pill('Offline', 'red', 'bad'));
@@ -87,7 +87,7 @@ const servers = (all) => h('select', {}, all.map((s) => h('option', { value: s.i
 
 async function newPage(kind) {
   const all = await publishers();
-  if (!all.length) return { body: [back('#apps', 'Apps'), heading('Add an app'), h('section', { class: 'card' }, h('div', { class: 'pad stack' }, h('p', {}, 'No server lets VueDeck put apps online yet. Run this on the server that should run them, and wait a minute:'), h('p', { class: 'link' }, ALLOW), h('p', { class: 'mut small' }, 'If it says the word “publish” is unknown, update the helper first: open the server’s page and use “Connect again”.')))] };
+  if (!all.length) return { body: [back('#apps', 'Apps'), heading('Add an app'), h('section', { class: 'card' }, h('div', { class: 'pad stack' }, h('p', {}, 'No server lets Burgut put apps online yet. Run this on the server that should run them, and wait a minute:'), h('p', { class: 'link' }, ALLOW), h('p', { class: 'mut small' }, 'If it says the word “publish” is unknown, update the helper first: open the server’s page and use “Connect again”.')))] };
   if (kind === 'compose') return composePage(all);
   const error = h('p', { class: 'error', role: 'alert' }), name = input('', { maxlength: '30', placeholder: 'shop' }), server = servers(all), spec = specForm(EMPTY);
   const save = (b) => run(b, async () => { location.hash = `apps/${(await api('apps/save', { server: server.value, name: name.value.trim(), spec: spec.read() })).id}`; }, error);
@@ -148,7 +148,7 @@ async function appPage(id) {
     ].filter(Boolean));
     if (done) location.hash = 'apps';
   });
-  const watch = (d) => step(async () => { await api('sites/save', { url: `https://${d}` }); say('VueDeck now asks it every minute. See Websites.'); });
+  const watch = (d) => step(async () => { await api('sites/save', { url: `https://${d}` }); say('Burgut now asks it every minute. See Websites.'); });
 
   const top = h('div', { class: 'stack' }), head = h('div', {}), list = h('div', {});
   const draw = () => {
@@ -201,7 +201,7 @@ async function appPage(id) {
     body: [back('#apps', 'Apps'), head,
       h('div', { class: 'stack' },
         owner() ? h('div', { class: 'btns' }, may('publish') ? [h('a', { class: 'btn fill', href: `#apps/${id}/change` }, 'Change'), button('Update to the newest image', act('apps/update', {}))] : null, button('Remove', remove, 'bad')) : null,
-        owner() && !a.silent && !a.may.includes('publish') ? banner('This server no longer lets VueDeck change apps', `Run on it: ${ALLOW}`, 'blu', 'info') : null,
+        owner() && !a.silent && !a.may.includes('publish') ? banner('This server no longer lets Burgut change apps', `Run on it: ${ALLOW}`, 'blu', 'info') : null,
         top, places, care.part, list, g.parts, h('p', { class: 'mut small' }, 'Visits are only counted. Nobody writes down who came or what they opened.'),
         a.near.length ? h('p', { class: 'mut small' }, `It can reach ${a.near.map((n) => `${n.name} as “${n.alias}”`).join(', ')}, and they reach it as “${a.alias}”.`) : null)],
     again: async () => { a = { ...a, ...(await post('app', { id, quiet: true })) }; draw(); await care.again(); await g.again(); },

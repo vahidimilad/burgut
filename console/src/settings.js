@@ -35,7 +35,7 @@ export function createMailRoutes({ settings, mail, note, emailOf }) {
       if (user && !pass) return no(400, 'mail_password');
       const next = { host, port, user, from, password: pass };
       try {
-        await mail.send(emailOf(who), 'VueDeck can send email', 'This is a test. From now on VueDeck writes to the owners when something is wrong.', next);
+        await mail.send(emailOf(who), 'Burgut can send email', 'This is a test. From now on Burgut writes to the owners when something is wrong.', next);
       } catch (err) {
         console.error(`test email not sent: ${err?.code ?? err?.name ?? 'error'}`);
         return no(502, 'mail_test');

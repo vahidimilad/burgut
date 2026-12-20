@@ -1,4 +1,4 @@
-/** The database of VueDeck. Emails and settings are sealed; session, invitation and server keys are kept only as hashes. */
+/** The database of Burgut. Emails and settings are sealed; session, invitation and server keys are kept only as hashes. */
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -162,7 +162,9 @@ CREATE TABLE IF NOT EXISTS backups (
   still REAL,                         -- seconds the app stood still
   away INTEGER NOT NULL DEFAULT 0,    -- it is in the storage too
   looked INTEGER NOT NULL DEFAULT 0,  -- and was fetched from there and read to its end
-  text BLOB NOT NULL                  -- sealed
+  text BLOB NOT NULL,                 -- sealed
+  links INTEGER NOT NULL DEFAULT 0,   -- storage links given out while it was being made
+  sent INTEGER NOT NULL DEFAULT 0     -- the whole file reached the storage; it may be read back before it counts as good
 ) STRICT;
 CREATE INDEX IF NOT EXISTS backups_app ON backups (app, at);
 CREATE TABLE IF NOT EXISTS storage_drops ( -- old backups that still have to leave the storage
@@ -213,7 +215,8 @@ CREATE TABLE IF NOT EXISTS checks (
 CREATE TABLE IF NOT EXISTS problems (
   id TEXT PRIMARY KEY,
   about TEXT NOT NULL,                -- a server or site id
-  text TEXT NOT NULL,
+  text TEXT NOT NULL,                 -- for owners; may hold what a server said
+  plain TEXT,                         -- for emails and viewers: only words of Burgut and names people typed
   since INTEGER NOT NULL,
   told INTEGER NOT NULL DEFAULT 0
 ) STRICT;
@@ -224,7 +227,7 @@ export function openStore(file) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
   // Columns that came after the first version of a table.
-  for (const [table, column, kind] of [['releases', 'files', 'INTEGER']]) { // when the backup was made that a release put back
+  for (const [table, column, kind] of [['releases', 'files', 'INTEGER'], ['backups', 'links', 'INTEGER NOT NULL DEFAULT 0'], ['backups', 'sent', 'INTEGER NOT NULL DEFAULT 0'], ['problems', 'plain', 'TEXT']]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${kind}`);
   }
   const ready = new Map();

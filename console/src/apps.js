@@ -1,5 +1,5 @@
 /**
- * Apps put online on the servers. VueDeck keeps what each release is made of, sealed, and asks the server to do it.
+ * Apps put online on the servers. Burgut keeps what each release is made of, sealed, and asks the server to do it.
  * The server says how it went and keeps the old release until the new one works; what it says counts.
  */
 import { resolve4, resolve6 } from 'node:dns/promises';
@@ -136,7 +136,7 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
     }
   };
   const WHY = {
-    silent: 'The server is silent.', not_allowed: 'The server does not allow publishing. Run on it: sudo vuedeck-helper allow errors logs restart publish', wait: 'The server has too much to do.', slow: 'The server did not answer in time.',
+    silent: 'The server is silent.', not_allowed: 'The server does not allow publishing. Run on it: sudo burgut-helper allow errors logs restart publish', wait: 'The server has too much to do.', slow: 'The server did not answer in time.',
   };
   /** `restore` is the backup to put back, `files` when it was made, `undo` for when the server does not take it. */
   async function start(app, spec, s, digest = '', back = null, { restore = null, files = null, undo } = {}) {
@@ -165,12 +165,12 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
       if (store.get('SELECT 1 x FROM apps WHERE server = ? AND name = ?', server, name)) throw new Wrong(`There is already an app named ${name} on this server.`);
       if (store.get('SELECT count(*) n FROM apps').n >= MOST) return no(409, 'most');
       const grp = isName(group) ? group : name, as = alias === undefined || alias === null || alias === '' ? name : alias;
-      if (!isAlias(as)) throw new Wrong(`“${String(as).slice(0, 80)}” cannot be the name other apps use for it. Use letters, numbers, - and _, and do not start with vd- or vuedeck.`);
+      if (!isAlias(as)) throw new Wrong(`“${String(as).slice(0, 80)}” cannot be the name other apps use for it. Use letters, numbers, - and _, and do not start with vd- or burgut.`);
       if (store.get('SELECT 1 x FROM apps WHERE server = ? AND grp = ? AND alias = ?', server, grp, as)) throw new Wrong(`Another app in the group ${grp} is already reached as ${as}.`);
       app = { id: random(16), server, name, grp, alias: as };
     }
     for (const d of spec.domains) {
-      if (d === own) throw new Wrong(`${d} is the address of VueDeck itself.`);
+      if (d === own) throw new Wrong(`${d} is the address of Burgut itself.`);
       const other = store.all('SELECT * FROM apps WHERE server = ? AND id <> ?', app.server, app.id).find((x) => [x.live, lastOf(x.id).n].some((n) => n !== null && specOf(releaseOf(x.id, n)).domains.includes(d)));
       if (other) throw new Wrong(`${d} already belongs to ${other.name}.`);
     }
@@ -197,7 +197,12 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
       const r = await ask(app.server, 'undeploy', { app: app.name, data: data === true });
       if (r.error) return { status: 502, body: { error: r.error, text: r.text } };
     }
-    store.run('DELETE FROM apps WHERE id = ?', app.id);
+    store.together(() => {
+      // With its files gone, its backups leave the storage too. When the files are kept, so are the backups: an app
+      // added again under the same name on this server has the same folder and key there, and can be put back from them.
+      if (data === true && here !== true) for (const b of store.all("SELECT name FROM backups WHERE app = ? AND name IS NOT NULL AND (away = 1 OR state <> 'good')", app.id)) store.run('INSERT OR IGNORE INTO storage_drops (folder, name) VALUES (?, ?)', `${app.server}/${app.name}`, b.name);
+      store.run('DELETE FROM apps WHERE id = ?', app.id);
+    });
     note(s.staff, `${here === true ? 'took off the list' : 'removed'} the app ${app.name}${data === true && here !== true ? ' and its files' : ''}`, app.server);
     return ok();
   }

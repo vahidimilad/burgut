@@ -1,6 +1,6 @@
 /**
  * Who may do what. People sign in with a passkey only. Every request is checked here: that it comes from
- * VueDeck's own page, the session, the role, and for serious actions a passkey used in the last minutes.
+ * Burgut's own page, the session, the role, and for serious actions a passkey used in the last minutes.
  */
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 
@@ -10,7 +10,7 @@ import { cleanEmail } from './limits.js';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 const IDLE_MS = 30 * MINUTE, LONGEST_MS = 12 * HOUR, FRESH_MS = 5 * MINUTE, INVITE_MS = 48 * HOUR, LOG_MS = 365 * DAY;
-const COOKIE = '__Host-vuedeck';
+const COOKIE = '__Host-burgut';
 
 /** Makes a one-time invitation and returns its token. Also used by bin/deck.js on the server. */
 export function makeInvite({ store, keys, now }, { email, role, by = null }) {
@@ -19,6 +19,33 @@ export function makeInvite({ store, keys, now }, { email, role, by = null }) {
   store.run('DELETE FROM invites WHERE email_find = ?', find);
   store.run('INSERT INTO invites (token, email_find, email, role, by, at) VALUES (?, ?, ?, ?, ?, ?)', hash(token), find, keys.seal(email, 'invite'), role, by, now());
   return token;
+}
+
+/**
+ * After a restore: people removed since then stay removed, and nobody marked removed keeps a passkey or recovery code.
+ * `live` is the database that ran until now, when there is one; it is closed here. Says who can come in, and who was kept out.
+ */
+export function keepOut(s, live) {
+  const gone = new Set();
+  if (live) {
+    try {
+      for (const r of live.all('SELECT id FROM staff WHERE gone = 1')) gone.add(r.id);
+      // Also who was removed and whose row is gone since, but not who was invited again and is back.
+      for (const r of live.all("SELECT about FROM log WHERE what = 'removed someone from the team' AND about NOT IN (SELECT id FROM staff)")) gone.add(r.about);
+    } catch {
+      // a damaged database is why one restores: then only what the backup says
+    } finally {
+      live.close();
+    }
+  }
+  const removed = s.all('SELECT * FROM staff WHERE gone = 0').filter((p) => gone.has(p.id));
+  s.together(() => {
+    for (const p of removed) s.run('UPDATE staff SET gone = 1 WHERE id = ?', p.id);
+    for (const table of ['passkeys', 'recovery']) s.run(`DELETE FROM ${table} WHERE staff IN (SELECT id FROM staff WHERE gone = 1)`);
+    if (removed.length) s.run('INSERT INTO log (at, what) VALUES (?, ?)', Date.now(), `kept ${removed.length} removed ${removed.length === 1 ? 'person' : 'people'} out after a restore`);
+  });
+  const staff = s.all("SELECT s.*, (SELECT count(*) FROM passkeys WHERE staff = s.id) keys FROM staff s WHERE gone = 0 ORDER BY role = 'owner' DESC, added_at");
+  return { staff, removed };
 }
 
 /** 16 letters and numbers, without ones that look alike. */
@@ -63,7 +90,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
   }
 
   const askNewPasskey = (use, staffId, email) => generateRegistrationOptions({
-    rpName: 'VueDeck', rpID, userName: email, userID: new Uint8Array(Buffer.from(staffId)), challenge: nonces.make(use), attestationType: 'none',
+    rpName: 'Burgut', rpID, userName: email, userID: new Uint8Array(Buffer.from(staffId)), challenge: nonces.make(use), attestationType: 'none',
     // An invitation takes the place of all old passkeys, so the same device may make a new one.
     excludeCredentials: use.startsWith('invite') ? [] : store.all('SELECT id FROM passkeys WHERE staff = ?', staffId),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
@@ -117,7 +144,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     if (!row) return no(401, 'recovery');
     store.run('DELETE FROM recovery WHERE code = ?', row.code);
     note(row.staff, 'used a recovery code');
-    void tell('A recovery code was used', 'Someone signed in to VueDeck with a recovery code. If it was not one of you, remove that person from the team right away and invite them again.');
+    void tell('A recovery code was used', 'Someone signed in to Burgut with a recovery code. If it was not one of you, remove that person from the team right away and invite them again.');
     return { ...ok(), cookie: start(row.staff, 1) };
   }
 
@@ -210,6 +237,8 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
   function dropKey({ id }, s) {
     if (store.get('SELECT count(*) n FROM passkeys WHERE staff = ?', s.staff).n < 2) return no(409, 'last_passkey');
     if (!store.run('DELETE FROM passkeys WHERE id = ? AND staff = ?', String(id), s.staff)) return no(404, 'gone');
+    // A passkey is often removed because its device was lost: whoever is signed in elsewhere is out.
+    store.run('DELETE FROM staff_sessions WHERE staff = ? AND id <> ?', s.staff, s.id);
     note(s.staff, 'removed a passkey');
     return ok();
   }
@@ -287,5 +316,6 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
   const known = (path) => Object.hasOwn(OPEN, path) || Object.hasOwn(ROUTES, path);
   /** Without counting as someone being there. */
   const isOwner = (cookies) => session(cookies, true)?.role === 'owner';
-  return { handle, tidy, known, isOwner, owners, note, logged, askPasskey, provePasskey, myEmail };
+  const isStaff = (cookies) => !!session(cookies, true);
+  return { handle, tidy, known, isOwner, isStaff, owners, note, logged, askPasskey, provePasskey, myEmail };
 }

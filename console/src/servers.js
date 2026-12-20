@@ -1,6 +1,6 @@
 /**
  * The servers being watched. Each runs our helper, which calls here: a report every minute, and, only if that
- * server allows more than watching, a waiting request for the next task. VueDeck never connects to a server.
+ * server allows more than watching, a waiting request for the next task. Burgut never connects to a server.
  */
 import { isIP } from 'node:net';
 
@@ -16,7 +16,7 @@ const NEEDS = { logs: 'logs', search: 'logs', restart: 'restart', deploy: 'publi
 /** When to send an alarm, in percent. Each must last a while, so a short peak sends nothing. */
 export const LIMITS = { disk: 85, memory: 92, busy: 90 };
 const NEAR = 0.92, LOOPS = 3; // of a service's own memory limit; restarts in ten minutes
-const SERVICES = 200, KEPT_NAMES = 1000, PROBLEMS = 100; // of one server, so that one in the wrong hands cannot fill VueDeck
+const SERVICES = 200, KEPT_NAMES = 1000, PROBLEMS = 100; // of one server, so that one in the wrong hands cannot fill Burgut
 const CALLS = { report: 30, next: 240, done: 240, 'shell/out': 500, 'shell/in': 500, storage: 300 }; // a minute
 const WEEK = 7 * 24 * 60 * 60_000;
 
@@ -37,6 +37,7 @@ export function cleanReport(r) {
     busy: num(r.busy, 1), memory: pair(r.memory), disk: pair(r.disk), came: num(r.came), went: num(r.went),
     ip: publicIp(r.ip, 4), ip6: publicIp(r.ip6, 6),
     docker: ['yes', 'no', 'failed'].includes(r.docker) ? r.docker : 'no',
+    guard: ['ok', 'missing', 'old'].includes(r.guard) ? r.guard : null, // the firewall rules for apps, only where publishing is allowed
     services: (Array.isArray(r.services) ? r.services : []).filter((s) => NAME.test(s?.name ?? '')).slice(0, SERVICES).map((s) => ({
       name: s.name, image: str(s.image, 200), state: str(s.state, 20), health: str(s.health, 20), since: num(s.since), keep: s.keep === true,
       busy: num(s.busy, 1), memory: num(s.memory), limit: num(s.limit), came: num(s.came), went: num(s.went), restarts: Math.floor(num(s.restarts, 1e9)), oom: Math.floor(num(s.oom, 1e9)),
@@ -55,18 +56,20 @@ export function wrongWith(s) {
 
 export function findProblems(id, r, limits = LIMITS) {
   const out = [];
-  const add = (what, text, after = 2 * MINUTE) => out.push({ id: `${id} ${what}`, text, after });
+  // Service names come from the server, so emails and viewers get a sentence without them.
+  const add = (what, text, after = 2 * MINUTE, plain = text) => out.push({ id: `${id} ${what}`, text, plain, after });
   const share = (p) => (p.total ? p.used / p.total : 0);
   if (share(r.disk) * 100 > limits.disk) add('disk', `The disk is more than ${limits.disk}% full.`);
   if (share(r.memory) * 100 > limits.memory) add('memory', `Memory is more than ${limits.memory}% full.`, 10 * MINUTE);
   if (r.busy * 100 > limits.busy) add('busy', `The processor is more than ${limits.busy}% busy.`, 15 * MINUTE);
   if (r.docker === 'failed') add('docker', 'Docker does not answer, so its services cannot be seen.');
+  if (r.guard === 'missing' || r.guard === 'old') add('guard', 'The firewall rules for apps are not in place, so this server starts no apps or jobs. Run there: sudo systemctl start burgut-guard');
   for (const s of r.services) {
     const text = s.app ? null : s.loops ? `${s.name} keeps stopping and starting again.` : wrongWith(s); // apps are looked at as a whole
-    if (text) add(`service ${s.name}`, text);
-    if (s.oomAt && r.at - s.oomAt < HOUR) add(`oom ${s.name}`, `${s.name} ran out of memory${s.limit ? `: it needed more than its limit of ${Math.round(s.limit / 1024 ** 2)} MB` : ''}. It, or a part of it, was stopped.`, 0);
-    else if (s.state === 'running' && s.limit && s.memory / s.limit > NEAR) add(`near ${s.name}`, `${s.name} uses more than ${NEAR * 100}% of the memory it may use.`, 10 * MINUTE);
-    if (s.app && s.loops) add(`loops ${s.name}`, `${s.name} keeps stopping and starting again.`, 0);
+    if (text) add(`service ${s.name}`, text, 2 * MINUTE, 'A service does not run as it should. Open Burgut to see which.');
+    if (s.oomAt && r.at - s.oomAt < HOUR) add(`oom ${s.name}`, `${s.name} ran out of memory${s.limit ? `: it needed more than its limit of ${Math.round(s.limit / 1024 ** 2)} MB` : ''}. It, or a part of it, was stopped.`, 0, 'A service ran out of memory. Open Burgut to see which.');
+    else if (s.state === 'running' && s.limit && s.memory / s.limit > NEAR) add(`near ${s.name}`, `${s.name} uses more than ${NEAR * 100}% of the memory it may use.`, 10 * MINUTE, `A service uses more than ${NEAR * 100}% of the memory it may use. Open Burgut to see which.`);
+    if (s.app && s.loops) add(`loops ${s.name}`, `${s.name} keeps stopping and starting again.`, 0, 'A service keeps stopping and starting again. Open Burgut to see which.');
   }
   return out;
 }
@@ -290,11 +293,11 @@ export function createServers({ store, now, allow, origin, problems, errors, app
   /** Every minute: servers that went quiet. */
   function look() {
     for (const row of store.all('SELECT * FROM servers WHERE key IS NOT NULL AND seen_at IS NOT NULL')) {
-      // After a restart of VueDeck itself every server gets time to call again.
+      // After a restart of Burgut itself every server gets time to call again.
       if (now() - Math.max(row.seen_at, startedAt) <= SILENT_MS) continue;
       // Nobody knows whether its other problems are over, so they stay.
-      const silent = `${row.id} silent`, before = problems.of(row.id).filter((p) => p.id !== silent).map((p) => ({ id: p.id, text: p.text, after: Infinity }));
-      problems.keep(row.id, row.name, [...before, { id: silent, text: 'The server is silent. It may be off, or its connection or the VueDeck helper has stopped.', after: 0 }]);
+      const silent = `${row.id} silent`, before = problems.of(row.id).filter((p) => p.id !== silent).map((p) => ({ id: p.id, text: p.text, plain: p.plain, after: Infinity }));
+      problems.keep(row.id, row.name, [...before, { id: silent, text: 'The server is silent. It may be off, or its connection or the Burgut helper has stopped.', after: 0 }]);
     }
   }
   return {
@@ -312,7 +315,7 @@ export function createServers({ store, now, allow, origin, problems, errors, app
     tidy: () => { tidyHistory(store, 'readings', now()); tidyHistory(store, 'service_readings', now()); names.clear(); },
     routes: {
       servers: { who: 'all', run: () => ok({ servers: all() }) },
-      server: { who: 'all', run: ({ id }) => { const row = find(id); return row ? ok({ ...card(row), list: problems.of(row.id).map((p) => ({ text: p.text, since: p.since })) }) : no(404, 'gone'); } },
+      server: { who: 'all', run: ({ id }, s) => { const row = find(id); return row ? ok({ ...card(row), list: problems.of(row.id).map((p) => ({ text: s.role === 'owner' ? p.text : p.plain ?? p.text, since: p.since })) }) : no(404, 'gone'); } },
       'server/history': { who: 'all', run: history },
       service: { who: 'all', run: service },
       'service/history': { who: 'all', run: serviceHistory },

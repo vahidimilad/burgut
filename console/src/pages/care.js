@@ -27,7 +27,7 @@ export async function showKey() {
   const { key } = await api('storage/key');
   const kept = await open('The key of your backups', (close) => [
     h('p', {}, 'All backups are encrypted with this key. Save it in your password manager now.'),
-    h('p', { class: 'mut' }, 'If the server of VueDeck is lost, this key is the only way to open a backup. Nobody can make it again. Show it to nobody.'), h('p', { class: 'link' }, key),
+    h('p', { class: 'mut' }, 'If the server of Burgut is lost, this key is the only way to open a backup. Nobody can make it again. Show it to nobody.'), h('p', { class: 'link' }, key),
     h('div', { class: 'btns' }, button('Copy', async () => { await navigator.clipboard.writeText(key); say('Copied.'); }), button('Later', () => close(false)), button('I saved it', () => close(true), 'fill')),
   ]);
   if (kept) await post('storage/kept');
@@ -75,7 +75,7 @@ export async function careOf(app, may, changed) {
     return card(['Backups', ...(owner() ? [button('Back up now', act('backups/now', {}, 'The backup is on its way.'), '', { disabled: !may() }), button(c.plan ? 'Change' : 'Turn on', plan, c.plan ? '' : 'fill')] : [])],
       h('div', { class: 'pad stack' },
         c.plan ? h('p', {}, `${whenText(c.plan.when)} · the last ${number(c.plan.keep)} are kept · next ${at(c.plan.next)}`) : banner('The files of this app are not backed up', 'They are only on one disk. Turn on backups to keep copies.'),
-        c.kept === false && owner() ? banner('Save the key of your backups', h('span', {}, 'Without it nobody can open them if VueDeck is lost. ', button('Show the key', step(async () => { await showKey(); await load(); })))) : null,
+        c.kept === false && owner() ? banner('Save the key of your backups', h('span', {}, 'Without it nobody can open them if Burgut is lost. ', button('Show the key', step(async () => { await showKey(); await load(); })))) : null,
         (c.plan || c.backups.length) && !c.away ? banner('The backups are only on the same server', owner() ? h('span', {}, 'If its disk breaks, they are gone too. ', h('a', { href: '#settings' }, 'Add a storage'), ' in another place.') : 'If its disk breaks, they are gone too.', 'blu', 'info') : null),
       rows.length ? h('div', { class: 'tall' }, table(['Made', 'State', ''], rows)) : null);
   }
@@ -118,20 +118,20 @@ export async function storageCard(redraw) {
   const user = h('input', { value: s.user ?? '', autocomplete: 'off', spellcheck: 'false' }), secret = h('input', { type: 'password', autocomplete: 'new-password', placeholder: s.url ? 'As before' : '' });
   const save = async () => {
     const { kept } = await api('storage/save', { url: url.value, bucket: bucket.value, region: region.value, user: user.value, secret: secret.value });
-    say('Saved. VueDeck wrote a file there, read it back and deleted it.');
+    say('Saved. Burgut wrote a file there, read it back and deleted it.');
     if (!kept) await showKey();
     await redraw();
   };
   const remove = async () => {
-    if (!(await sure('Stop using this storage?', 'New backups then stay only on their own servers. The files that are in the storage stay there, and VueDeck cannot fetch them any more.', 'Stop'))) return;
+    if (!(await sure('Stop using this storage?', 'New backups then stay only on their own servers. The files that are in the storage stay there, and Burgut cannot fetch them any more.', 'Stop'))) return;
     await api('storage/remove');
     await redraw();
   };
   return card('Storage for backups', h('form', { class: 'pad form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, save, error); } },
     h('p', { class: 'mut' }, 'A copy of every backup goes there, so nothing is lost when a server breaks. Use any storage that speaks S3, best at another company or in another city. Everything is encrypted before it leaves the server.'),
-    s.url ? (s.text ? banner('VueDeck itself could not be backed up', s.text) : h('p', {}, s.self ? `VueDeck itself is saved there every day. Last time: ${at(s.self)}` : 'VueDeck itself is saved there every day. The first time is on its way.')) : null,
+    s.url ? (s.text ? banner('Burgut itself could not be backed up', s.text) : h('p', {}, s.self ? `Burgut itself is saved there every day. Last time: ${at(s.self)}` : 'Burgut itself is saved there every day. The first time is on its way.')) : null,
     field('Address', url), h('div', { class: 'two' }, field('Bucket', bucket), field('Region', region)), h('div', { class: 'two' }, field('Access key', user), field('Secret key', secret)), error,
     h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and try it'), s.url ? button('Stop using it', step(remove), 'bad') : null),
-    s.kept !== null ? h('div', { class: 'stack' }, s.kept ? null : banner('Save the key of your backups', 'Without it nobody can open them if VueDeck is lost.'), h('div', {}, button('Show the backup key', step(async () => { if (await showKey()) await redraw(); })))) : null,
-    h('p', { class: 'mut small' }, 'The access key stays in VueDeck: your servers never get it, and they cannot delete what is in the storage. Give it only this one bucket. If the storage can keep old versions or lock files, turn that on: then nobody who gets into VueDeck can delete your backups either.')));
+    s.kept !== null ? h('div', { class: 'stack' }, s.kept ? null : banner('Save the key of your backups', 'Without it nobody can open them if Burgut is lost.'), h('div', {}, button('Show the backup key', step(async () => { if (await showKey()) await redraw(); })))) : null,
+    h('p', { class: 'mut small' }, 'The access key stays in Burgut: your servers never get it, and they cannot delete what is in the storage. Give it only this one bucket. If the storage can keep old versions or lock files, turn that on: then nobody who gets into Burgut can delete your backups either.')));
 }

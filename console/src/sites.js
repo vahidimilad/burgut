@@ -1,4 +1,9 @@
 /** Asks each website every minute whether it answers. Only the status and the time it took are kept. */
+import { lookup as dnsLookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { BlockList, isIP } from 'node:net';
+
 import { no, ok } from './answers.js';
 import { random } from './crypto.js';
 import { rangeOf, slots, tidyHistory } from './history.js';
@@ -16,19 +21,73 @@ function cleanUrl(v) {
 }
 const REASONS = {
   ENOTFOUND: 'there is no such address', EAI_AGAIN: 'the address could not be looked up', ECONNREFUSED: 'the server refuses the connection', ECONNRESET: 'the connection was cut off',
-  CERT_HAS_EXPIRED: 'its certificate has expired', ERR_TLS_CERT_ALTNAME_INVALID: 'its certificate is for another address', DEPTH_ZERO_SELF_SIGNED_CERT: 'its certificate is not trusted',
+  INWARD: 'it leads to Burgut\'s own machine, where Burgut does not ask', CERT_HAS_EXPIRED: 'its certificate has expired', ERR_TLS_CERT_ALTNAME_INVALID: 'its certificate is for another address', DEPTH_ZERO_SELF_SIGNED_CERT: 'its certificate is not trusted',
 };
-const why = (err) => (err?.name === 'TimeoutError' ? 'no answer in 10 seconds' : REASONS[err?.cause?.code] ?? 'no connection');
+/** Addresses of Burgut's own machine, and where hosting companies hand out a server's keys. A LAN stays allowed.
+ * The list also knows them written as IPv6, such as ::ffff:7f00:1. */
+const OWN = new BlockList();
+for (const [net, bits] of [['127.0.0.0', 8], ['169.254.0.0', 16], ['0.0.0.0', 8]]) OWN.addSubnet(net, bits, 'ipv4');
+for (const a of ['::1', '::']) OWN.addAddress(a, 'ipv6');
+OWN.addSubnet('fe80::', 10, 'ipv6');
+const nearby = (address) => { const kind = isIP(address); return kind ? OWN.check(address, kind === 6 ? 'ipv6' : 'ipv4') : true; };
+const defaultLookup = (host) => dnsLookup(host, { all: true, verbatim: true });
+const timedOut = (err) => err?.name === 'TimeoutError' || err?.cause?.name === 'TimeoutError';
+const why = (err) => (timedOut(err) ? 'no answer in 10 seconds' : REASONS[err?.cause?.code ?? err?.code] ?? 'no connection');
 
-export function createSites({ store, now, problems, note, fetchImpl = fetch }) {
+/** One GET to the address that was checked, never to a new answer of the name server. The certificate is checked for the
+ * name. Only the status counts: the body is not read, and a redirect is not followed. */
+export function askAt(url, { address, family, headers, signal }) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    // Answered on the next tick: Node's TLS breaks when a lookup answers at once.
+    const pin = address && ((host, o, done) => process.nextTick(() => (o?.all ? done(null, [{ address, family }]) : done(null, address, family))));
+    const req = (u.protocol === 'https:' ? https : http).request(u, { method: 'GET', headers, signal, ...(pin ? { lookup: pin } : {}) }, (res) => {
+      resolve({ status: res.statusCode });
+      res.destroy();
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+export function createSites({ store, now, problems, note, fetchImpl = askAt, lookup = defaultLookup }) {
   const find = (id) => store.get('SELECT * FROM sites WHERE id = ?', String(id));
+  /** True when the address leads to this machine or its cloud: Burgut does not ask there. */
+  async function inward(url) {
+    try {
+      await target(url);
+      return false;
+    } catch (err) {
+      return err?.code === 'INWARD';
+    }
+  }
+  /** The address to ask: one that was checked. Refused when any address of the name leads to this machine or its cloud. */
+  async function target(url) {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+    const inwardError = () => Object.assign(new Error('inward'), { code: 'INWARD' });
+    if (isIP(host)) {
+      if (nearby(host)) throw inwardError();
+      return {};
+    }
+    let found;
+    try {
+      found = await lookup(host);
+    } catch (err) {
+      throw Object.assign(new Error('lookup'), { code: err?.code === 'EAI_AGAIN' ? 'EAI_AGAIN' : 'ENOTFOUND' });
+    }
+    if (!found.length) throw Object.assign(new Error('lookup'), { code: 'ENOTFOUND' });
+    if (found.some((a) => nearby(a.address))) throw inwardError();
+    return { address: found[0].address, family: found[0].family ?? isIP(found[0].address) };
+  }
 
   async function check(site) {
     const start = performance.now();
     let good = false, answer;
     try {
-      const r = await fetchImpl(site.url, { headers: { 'User-Agent': 'VueDeck' }, signal: AbortSignal.timeout(LONGEST_MS) });
-      void r.body?.cancel().catch(() => undefined);
+      const to = await target(site.url);
+      // A redirect is an answer too: it is not followed, so it cannot lead Burgut to a place it would not ask itself.
+      const r = await fetchImpl(site.url, { ...to, headers: { 'User-Agent': 'Burgut' }, redirect: 'manual', signal: AbortSignal.timeout(LONGEST_MS) });
+      void r.body?.cancel?.().catch(() => undefined);
       good = r.status < 400;
       answer = String(r.status);
     } catch (err) {
@@ -71,9 +130,10 @@ export function createSites({ store, now, problems, note, fetchImpl = fetch }) {
     if (!r || !find(id)) return no(404, 'gone');
     return ok({ ...r, rows: store.all('SELECT at, n, good, ms FROM checks WHERE site = ? AND step = ? AND at >= ? ORDER BY at', String(id), r.step, r.from) });
   }
-  function save({ id, name: typed, url: u }, s) {
+  async function save({ id, name: typed, url: u }, s) {
     const url = cleanUrl(u), old = id ? find(id) : null;
     if (!url) return no(400, 'url');
+    if (await inward(url)) return no(400, 'url_inward');
     if (id && !old) return no(404, 'gone');
     const name = (typeof typed === 'string' ? typed.replace(/\s+/g, ' ').trim().slice(0, 60) : '') || new URL(url).hostname;
     if (!old && store.get('SELECT count(*) n FROM sites').n >= MOST) return no(409, 'most');

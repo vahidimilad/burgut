@@ -50,7 +50,7 @@ export function createShell({ now, note, tell, access, send, serverOf }) {
       w.id = `w${w.id}`; // a name in systemd must not begin with -
       all.set(w.id, w);
       note(s.staff, 'opened a command window', id);
-      void tell(`A command window was opened on ${server.name}`, `${access.email(s)} opened a command window on ${server.name}. It gives full control of that server. If this was not one of you: run there “sudo vuedeck-helper allow nothing”, then remove that person from the team.`);
+      void tell(`A command window was opened on ${server.name}`, `${access.email(s)} opened a command window on ${server.name}. It gives full control of that server. If this was not one of you: run there “sudo burgut-helper allow nothing”, then remove that person from the team.`);
       const r = await send(id, { id: w.id });
       if (r.error) { w.ended = 'no'; all.delete(w.id); return { status: r.error === 'not_allowed' ? 403 : 502, body: { error: r.error === 'not_allowed' ? 'shell_off' : r.error, text: r.text } }; }
       return ok({ window: w.id });

@@ -1,5 +1,5 @@
 /**
- * Backups of the folders that apps keep, and commands that run on a timer. VueDeck keeps the clock and the list; the
+ * Backups of the folders that apps keep, and commands that run on a timer. Burgut keeps the clock and the list; the
  * server does the work and says in its reports how it ended.
  */
 import { no, ok } from './answers.js';
@@ -10,6 +10,7 @@ import { cleanWhen, nextAt } from './times.js';
 
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 const LOST_MS = 5 * MINUTE, LOOK_MS = 7 * DAY, RUNS = 20, JOBS = 30, PARTS = 1000;
+const LONGEST_MS = 24 * 60 * MINUTE, LINKS = 2000, WEEKS = 4; // a backup that takes longer has failed; links one backup may ask for
 const whole = (v) => (Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), 1e15) : 0);
 const say = (v, most) => (typeof v === 'string' ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').slice(0, most) : '');
 
@@ -19,10 +20,29 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   const planOf = (app) => store.get('SELECT * FROM backup_plans WHERE app = ?', app);
   const runningCopy = (app) => store.get("SELECT 1 x FROM backups WHERE app = ? AND state = 'running'", app);
   const runningJob = (job) => store.get("SELECT 1 x FROM job_runs WHERE job = ? AND state = 'running'", job);
-  const failCopy = (id, text) => store.run("UPDATE backups SET state = 'failed', text = ?, done_at = ? WHERE id = ? AND state = 'running'", seal('backup', id, text), now(), id);
+  function failCopy(id, text) {
+    const b = store.get("SELECT b.name, a.server, a.name AS app_name FROM backups b JOIN apps a ON a.id = b.app WHERE b.id = ? AND b.state = 'running'", id);
+    if (b?.name) store.run('INSERT OR IGNORE INTO storage_drops (folder, name) VALUES (?, ?)', `${b.server}/${b.app_name}`, b.name); // what it sent so far
+    return store.run("UPDATE backups SET state = 'failed', text = ?, done_at = ? WHERE id = ? AND state = 'running'", seal('backup', id, text), now(), id);
+  }
   const failRun = (id, text) => store.run("UPDATE job_runs SET state = 'failed', text = ?, done_at = ? WHERE id = ? AND state = 'running'", seal('run', id, text), now(), id);
   const WHY = { silent: 'The server is silent.', not_allowed: 'The server does not allow it.', wait: 'The server has too much to do.', slow: 'The server did not answer in time.', gone: 'The server is gone.' };
   const folderOf = (app) => `${app.server}/${app.name}`, placeOf = (app) => storage.place(folderOf(app)), keyOf = (app) => storage.keyOf(folderOf(app));
+  /**
+   * The good backups of an app that may go: all but the `keep` newest, and never the newest one of each of the last
+   * 4 weeks. So a server in the wrong hands that sends new backups every day cannot push out the ones from before.
+   * `coming`: a new one is on its way, and will be the newest of this week.
+   */
+  function going(app, keep, coming = false) {
+    const good = store.all("SELECT * FROM backups WHERE app = ? AND state = 'good' ORDER BY at DESC, rowid DESC", app), stay = new Set(good.slice(0, Math.max(keep, 0)).map((b) => b.id));
+    // Weeks of the calendar, not counted back from now: the newest of a week that is over stays the newest of it.
+    const week = (at) => Math.floor(at / (7 * DAY)), current = week(now());
+    for (let w = coming ? 1 : 0; w < WEEKS; w++) {
+      const b = good.find((x) => week(x.at) === current - w);
+      if (b) stay.add(b.id);
+    }
+    return good.filter((b) => !stay.has(b.id));
+  }
 
   // ---- Doing it ----
 
@@ -33,8 +53,8 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   }
   async function backup(app, why) {
     const good = store.all("SELECT * FROM backups WHERE app = ? AND state = 'good' ORDER BY at DESC", app.id), keep = planOf(app.id)?.keep ?? 14;
-    const away = placeOf(app), looked = good.find((b) => b.looked)?.at ?? 0, id = newCopy(app, why);
-    const r = await ask(app.server, 'backup', { app: app.name, id, key: keyOf(app), away: !!away, look: !!away && now() - looked > LOOK_MS, drop: good.slice(keep - 1).map((b) => b.name) });
+    const away = placeOf(app), looked = good.find((b) => b.looked)?.at ?? 0, drop = going(app.id, keep - 1, true).map((b) => b.name), id = newCopy(app, why);
+    const r = await ask(app.server, 'backup', { app: app.name, id, key: keyOf(app), away: !!away, look: !!away && now() - looked > LOOK_MS, drop });
     if (r.error) failCopy(id, WHY[r.error] ?? r.text ?? 'The server could not do it.');
     return id;
   }
@@ -50,6 +70,8 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   /** Every minute: what is due, and what no server speaks about any more. */
   async function look() {
     const t = now(), later = [];
+    // A backup that takes hours is stuck, or a server keeps it open to get links. The one before a restore ends with its release.
+    for (const b of store.all("SELECT id, app, why FROM backups WHERE state = 'running' AND at < ?", t - LONGEST_MS)) if (b.why !== 'restore' || !apps.busy(b.app)) failCopy(b.id, 'It took more than 24 hours, so Burgut stopped waiting for it.');
     for (const p of store.all('SELECT * FROM backup_plans WHERE next_at <= ?', t)) {
       const app = apps.find(p.app), spec = apps.live(app);
       if (apps.busy(app.id) || runningCopy(app.id)) continue; // the next minute
@@ -64,7 +86,7 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
     }
     await Promise.all([clean(), ...later.map((f) => f())]);
   }
-  /** Old backups leave the storage. Only VueDeck can do that, so a server in the wrong hands cannot take them away. */
+  /** Old backups leave the storage. Only Burgut can do that, so a server in the wrong hands cannot take them away. */
   async function clean() {
     for (const { folder, name } of store.all('SELECT * FROM storage_drops LIMIT 50')) {
       const place = storage.place(folder);
@@ -87,12 +109,13 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       if (b) {
         if (c.state === 'none') store.run('DELETE FROM backups WHERE id = ?', id); // nothing to save before a restore
         else if (c.state !== 'good' || !COPY.test(c.name)) failCopy(id, say(c.text, 600) || 'The server could not do it.');
+        else if (b.name && b.name !== c.name) failCopy(id, 'The server named another file than the one it sent to the storage.');
         else {
           store.run("UPDATE backups SET state = 'good', text = ?, done_at = ?, name = ?, bytes = ?, files = ?, size = ?, still = ?, away = ?, looked = ? WHERE id = ?", seal('backup', id, say(c.text, 600)), now(), c.name, whole(c.bytes), whole(c.files), whole(c.size),
             Number.isFinite(c.still) && c.still >= 0 ? Math.min(c.still, 1e9) : 0, c.away === true ? 1 : 0, c.looked === true ? 1 : 0, id);
           // The server says which files it deleted, but it never decides which backups go.
           const gone = new Set(Array.isArray(c.dropped) ? c.dropped.slice(0, 200).map(String) : []);
-          for (const x of store.all("SELECT * FROM backups WHERE app = ? AND state = 'good' ORDER BY at DESC", b.app).slice(planOf(b.app)?.keep ?? 14)) if (gone.has(x.name) && x.id !== id) {
+          for (const x of going(b.app, planOf(b.app)?.keep ?? 14)) if (gone.has(x.name) && x.id !== id) {
             if (x.away) store.run('INSERT OR IGNORE INTO storage_drops (folder, name) VALUES (?, ?)', `${server}/${b.app_name}`, x.name);
             store.run('DELETE FROM backups WHERE id = ?', x.id);
           }
@@ -112,11 +135,33 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   /** A server asks for the next step with the storage, for a backup of its own app. A finished backup can only be read. */
   async function door(row, { op, app: typed, name, size, upload, n, tags }) {
     const app = store.get('SELECT * FROM apps WHERE server = ? AND name = ?', row.id, String(typed)), place = app && placeOf(app), refuse = (error) => ok({ error });
-    if (!place || typeof name !== 'string' || !COPY.test(name)) return refuse('VueDeck has no storage for this.');
-    const known = store.get('SELECT bytes FROM backups WHERE app = ? AND name = ?', app.id, name);
-    if (op === 'get') return ok({ url: linkTo(place, 'GET', name), bytes: known?.bytes ?? null });
-    if (known || !runningCopy(app.id)) return refuse('VueDeck does not wait for this backup.');
+    if (!place || typeof name !== 'string' || !COPY.test(name)) return refuse('Burgut has no storage for this.');
+    if (op === 'get') { // a backup Burgut knows as good, or the one being made once it is all there, to read it back
+      const known = store.get("SELECT bytes FROM backups WHERE app = ? AND name = ? AND state = 'good'", app.id, name);
+      if (known) return ok({ url: linkTo(place, 'GET', name), bytes: known.bytes });
+      const mine = store.get("SELECT * FROM backups WHERE app = ? AND name = ? AND state = 'running' AND sent = 1", app.id, name);
+      if (!mine) return refuse('Burgut has no such backup.');
+      if (mine.links >= LINKS) return refuse('This backup asked for too many links.');
+      store.run('UPDATE backups SET links = links + 1 WHERE id = ?', mine.id);
+      return ok({ url: linkTo(place, 'GET', name), bytes: mine.bytes });
+    }
     const up = typeof upload === 'string' && /^[\x21-\x7e]{1,2000}$/.test(upload) ? upload : null;
+    // Parts of a large file that did not end are thrown away, also after Burgut gave up on that backup.
+    if (op === 'stop') {
+      const b = store.get("SELECT id FROM backups WHERE app = ? AND name = ? AND state IN ('running', 'failed')", app.id, name);
+      if (!b || !up) return refuse('Burgut does not wait for this backup.');
+      try {
+        await storage.ask(place, 'DELETE', name, { query: { uploadId: up } });
+        return ok();
+      } catch (err) {
+        return refuse(say(String(err.message), 200));
+      }
+    }
+    // Only for the backup that is being made, for the one file it began with, and not without end.
+    const run = store.get("SELECT * FROM backups WHERE app = ? AND state = 'running'", app.id);
+    if (!run || (run.name && run.name !== name) || store.get("SELECT 1 x FROM backups WHERE app = ? AND name = ? AND state <> 'running'", app.id, name)) return refuse('Burgut does not wait for this backup.');
+    if (run.links >= LINKS) return refuse('This backup asked for too many links.');
+    store.run('UPDATE backups SET name = ?, links = links + 1 WHERE id = ?', name, run.id);
     try {
       if (op === 'put') return ok({ url: linkTo(place, 'PUT', name) });
       if (op === 'parts') {
@@ -124,15 +169,16 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
         return made ? ok({ upload: made }) : refuse('The storage did not take a large file.');
       }
       if (op === 'part' && up && Number.isInteger(n) && n >= 1 && n <= PARTS) return ok({ url: linkTo(place, 'PUT', name, { partNumber: n, uploadId: up }) });
-      if (op === 'stop' && up) { await storage.ask(place, 'DELETE', name, { query: { uploadId: up } }); return ok(); }
-      if (op !== 'end' || !Number.isInteger(size) || size < 1) return refuse('VueDeck does not know this step.');
+      if (op !== 'end' || !Number.isInteger(size) || size < 1) return refuse('Burgut does not know this step.');
       if (up) {
         if (!Array.isArray(tags) || !tags.length || tags.length > PARTS || !tags.every((t) => typeof t === 'string' && /^[\w"+/=-]{1,100}$/.test(t))) return refuse('The storage could not put a large file together.');
         const rows = tags.map((t, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${t}</ETag></Part>`).join('');
         const { said } = await storage.ask(place, 'POST', name, { query: { uploadId: up }, text: `<CompleteMultipartUpload>${rows}</CompleteMultipartUpload>`, ms: 10 * MINUTE });
         if (said.includes('<Error>')) return refuse('The storage could not put a large file together.');
       }
-      return (await storage.ask(place, 'HEAD', name)).size === size ? ok() : refuse('The storage did not keep the whole file.');
+      if ((await storage.ask(place, 'HEAD', name)).size !== size) return refuse('The storage did not keep the whole file.');
+      store.run('UPDATE backups SET sent = 1, bytes = ? WHERE id = ?', size, run.id);
+      return ok();
     } catch (err) {
       return refuse(say(String(err.message), 200));
     }
@@ -142,11 +188,21 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
     const out = [];
     for (const app of store.all('SELECT * FROM apps WHERE server = ?', server)) {
       const b = store.get("SELECT * FROM backups WHERE app = ? AND state <> 'running' ORDER BY at DESC, rowid DESC LIMIT 1", app.id);
-      if (b?.state === 'failed') out.push({ id: `${server} backup ${app.name}`, text: `The last backup of ${app.name} failed. ${open('backup', b.id, b.text).split('\n')[0]}`, after: 0 });
-      else if (b && !b.away && b.why !== 'restore' && storage.place('x') && open('backup', b.id, b.text)) out.push({ id: `${server} away ${app.name}`, text: `The last backup of ${app.name} is only on its own server. ${open('backup', b.id, b.text).split('\n')[0]}`, after: 0 });
+      // What the server said is only for owners on the page. Emails and viewers get words of Burgut.
+      if (b?.state === 'failed') out.push({ id: `${server} backup ${app.name}`, text: `The last backup of ${app.name} failed. ${open('backup', b.id, b.text).split('\n')[0]}`, plain: `The last backup of ${app.name} failed. Open Burgut to see why.`, after: 0 });
+      else if (b && !b.away && b.why !== 'restore' && storage.place('x') && open('backup', b.id, b.text)) out.push({ id: `${server} away ${app.name}`, text: `The last backup of ${app.name} is only on its own server. ${open('backup', b.id, b.text).split('\n')[0]}`, plain: `The last backup of ${app.name} is only on its own server. Open Burgut to see why.`, after: 0 });
+      const p = planOf(app.id), spec = apps.live(app);
+      if (p && spec?.volumes.length && spec.copies) { // a paused app is not backed up
+        const w = JSON.parse(p.at), next = nextAt(w, now()), most = Math.max(2 * DAY, 2 * (nextAt(w, next) - next)); // twice the time between two backups
+        const since = store.get("SELECT max(at) at FROM backups WHERE app = ? AND state = 'good'", app.id).at ?? store.get('SELECT min(at) at FROM backups WHERE app = ?', app.id).at;
+        if (since !== null && now() - since > most) {
+          const text = `${app.name} has had no good backup for ${Math.floor((now() - since) / DAY)} days.`;
+          out.push({ id: `${server} stale ${app.name}`, text, plain: text, after: 0 });
+        }
+      }
       for (const j of store.all('SELECT * FROM jobs WHERE app = ? AND active = 1', app.id)) {
         const r = store.get("SELECT * FROM job_runs WHERE job = ? AND state <> 'running' ORDER BY at DESC, rowid DESC LIMIT 1", j.id);
-        if (r?.state === 'failed') out.push({ id: `${server} job ${app.name}/${j.name}`, text: `The job ${j.name} of ${app.name} failed. ${open('run', r.id, r.text).split('\n')[0]}`, after: 0 }); // not its output: that stays off email
+        if (r?.state === 'failed') out.push({ id: `${server} job ${app.name}/${j.name}`, text: `The job ${j.name} of ${app.name} failed. ${open('run', r.id, r.text).split('\n')[0]}`, plain: `The job ${j.name} of ${app.name} failed. Open Burgut to see why.`, after: 0 });
       }
     }
     return out;
@@ -193,7 +249,7 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       note(s.staff, `set the backups of ${app.name}`, app.id);
       return ok();
     }) },
-    'backups/now': { who: 'owner', run: withApp(async (app, _, s) => {
+    'backups/now': { who: 'owner', fresh: true, run: withApp(async (app, _, s) => {
       if (runningCopy(app.id)) return no(409, 'care_busy');
       note(s.staff, `backed up ${app.name}`, app.id);
       return ok({ backup: await backup(app, 'hand') });
@@ -220,14 +276,14 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       note(s.staff, `${old ? 'changed' : 'added'} the job ${old?.name ?? name} of ${app.name}`, app.id);
       return ok({ job: id });
     }) },
-    'jobs/run': { who: 'owner', run: withApp(async (app, { job }, s) => {
+    'jobs/run': { who: 'owner', fresh: true, run: withApp(async (app, { job }, s) => {
       const j = store.get('SELECT * FROM jobs WHERE id = ? AND app = ?', String(job), app.id);
       if (!j) return no(404, 'gone');
       if (runningJob(j.id)) return no(409, 'care_busy');
       note(s.staff, `ran the job ${j.name} of ${app.name}`, app.id);
       return ok({ run: await work(j, app, 'hand') });
     }) },
-    'jobs/remove': { who: 'owner', run: withApp((app, { job }, s) => {
+    'jobs/remove': { who: 'owner', fresh: true, run: withApp((app, { job }, s) => {
       const j = store.get('SELECT * FROM jobs WHERE id = ? AND app = ?', String(job), app.id);
       if (!j) return no(404, 'gone');
       store.run('DELETE FROM jobs WHERE id = ?', j.id);

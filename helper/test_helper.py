@@ -11,6 +11,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helper  # noqa: E402
 
+GUARD = tempfile.NamedTemporaryFile(prefix='guard-', delete=False)  # the firewall rules are in place, unless a test says not
+helper.GUARD = GUARD.name
+
 ANSWERS, DROP_IMAGE, LOAD = helper.answers, helper.drop_image, helper.load  # the tests put others in their place
 
 
@@ -139,7 +142,7 @@ class Docker:
     """Just enough of Docker to publish on."""
     def __init__(self):
         self.all, self.networks, self.calls, self.n, self.reloads, self.breaks = {}, {}, [], 0, 0, None
-        self.add('vuedeck-door', {'vuedeck.door': '1'}, True)
+        self.add('burgut-door', {'burgut.door': '1'}, True)
 
     def add(self, name, labels, running=False, body=None):
         self.n += 1
@@ -169,7 +172,7 @@ class Docker:
         if part[1] == 'networks' and method == 'DELETE':
             del self.networks[part[2]]
         if what.startswith('/volumes'):
-            return json.dumps({'Volumes': [{'Name': 'vd_shop_data', 'Labels': {'vuedeck.app': 'shop'}}, {'Name': 'other', 'Labels': None}]}).encode()
+            return json.dumps({'Volumes': [{'Name': 'vd_shop_data', 'Labels': {'burgut.app': 'shop'}}, {'Name': 'other', 'Labels': None}]}).encode()
         if c and part[-1] == 'exec':
             self.reloads += 1
             return b'{"Id": "x"}'
@@ -209,7 +212,7 @@ class Publishes(unittest.TestCase):
         return self.p.news['shop']
 
     def test_strange_wishes(self):
-        for bad in (None, [], {}, {**WANT, 'app': '../x'}, {**WANT, 'app': 'a\n'}, {**WANT, 'group': 'A'}, {**WANT, 'alias': 'a b'}, {**WANT, 'alias': 'vd-shop-1-1'}, {**WANT, 'alias': 'VueDeck-console'}, {**WANT, 'alias': 'acme.example'}, {**WANT, 'release': 0}, {**WANT, 'release': True}, {**WANT, 'copies': 11}, {**WANT, 'copies': 1.5},
+        for bad in (None, [], {}, {**WANT, 'app': '../x'}, {**WANT, 'app': 'a\n'}, {**WANT, 'group': 'A'}, {**WANT, 'alias': 'a b'}, {**WANT, 'alias': 'vd-shop-1-1'}, {**WANT, 'alias': 'Burgut-console'}, {**WANT, 'alias': 'acme.example'}, {**WANT, 'release': 0}, {**WANT, 'release': True}, {**WANT, 'copies': 11}, {**WANT, 'copies': 1.5},
                     {**WANT, 'image': 'x y'}, {**WANT, 'image': 'nginx\n'}, {**WANT, 'image': 'nginx?fromSrc=-'}, {**WANT, 'digest': 'latest'}, {**WANT, 'domains': ['a.example {']}, {**WANT, 'domains': ['a.example\n']},
                     {**WANT, 'domains': ['localhost']}, {**WANT, 'port': '80'}, {**WANT, 'port': -1}, {**WANT, 'check': '/a b'}, {**WANT, 'env': [['A=B', 'x', True]]}, {**WANT, 'env': [['A', 5, True]]}, {**WANT, 'env': {}},
                     {**WANT, 'volumes': [['data', '/data']]}, {**WANT, 'copies': 1, 'volumes': [['/etc', '/data']]}, {**WANT, 'copies': 1, 'volumes': [['data', '/a/../b']]}, {**WANT, 'copies': 1, 'volumes': [['data', 'b:ro']]},
@@ -226,7 +229,7 @@ class Publishes(unittest.TestCase):
 
     def test_update_and_failure(self):
         self.assertEqual(self.put()['state'], 'live')
-        self.assertEqual(self.docker.names(), ['vd-shop-1-1', 'vd-shop-1-2', 'vuedeck-door'])
+        self.assertEqual(self.docker.names(), ['burgut-door', 'vd-shop-1-1', 'vd-shop-1-2'])
         host = next(x['Body']['HostConfig'] for x in self.docker.all.values() if x['Body'])
         self.assertEqual((host['CapDrop'], host['SecurityOpt'], host['Memory'], host['MemorySwap']), (['ALL'], ['no-new-privileges:true'], 256 << 20, 256 << 20))
         self.assertTrue(not {'Binds', 'Privileged', 'PortBindings', 'PidMode', 'Devices'} & set(host))
@@ -237,13 +240,13 @@ class Publishes(unittest.TestCase):
         self.assertEqual(news['state'], 'failed')
         self.assertIn('with code 3', news['text'])
         self.assertIn('ERROR with [hidden] for [email]', news['text'])
-        self.assertEqual((self.docker.names(), helper.read(helper.site_file('shop'))), (['vd-shop-1-1', 'vd-shop-1-2', 'vuedeck-door'], site))
+        self.assertEqual((self.docker.names(), helper.read(helper.site_file('shop'))), (['burgut-door', 'vd-shop-1-1', 'vd-shop-1-2'], site))
         self.docker.breaks = 'door'
         self.assertEqual(self.put(release=3)['state'], 'failed')
-        self.assertEqual((self.docker.names(), helper.read(helper.site_file('shop'))), (['vd-shop-1-1', 'vd-shop-1-2', 'vuedeck-door'], site))
+        self.assertEqual((self.docker.names(), helper.read(helper.site_file('shop'))), (['burgut-door', 'vd-shop-1-1', 'vd-shop-1-2'], site))
         self.docker.breaks = None
         self.assertEqual(self.put(release=4)['state'], 'live')
-        self.assertEqual(self.docker.names(), ['vd-shop-4-1', 'vd-shop-4-2', 'vuedeck-door'])
+        self.assertEqual(self.docker.names(), ['burgut-door', 'vd-shop-4-1', 'vd-shop-4-2'])
         with self.assertRaises(ValueError):
             self.put(release=4)
 
@@ -255,15 +258,15 @@ class Publishes(unittest.TestCase):
         self.assertEqual(self.put(release=2, **data)['state'], 'failed')
         order = [p for m, p in self.docker.calls if p.endswith('/stop?t=10') or 'create?name' in p]
         self.assertEqual([p.split('/')[-1] for p in order], ['stop?t=10', 'create?name=vd-shop-2-1'], 'the old one stops first')
-        self.assertEqual(self.docker.names(), ['vd-shop-1-1', 'vuedeck-door'], 'and comes back')
+        self.assertEqual(self.docker.names(), ['burgut-door', 'vd-shop-1-1'], 'and comes back')
 
     def test_pause_and_remove(self):
         self.put()
         self.assertEqual(self.put(release=2, copies=0)['state'], 'live')
-        self.assertEqual((self.docker.names(), os.path.exists(helper.site_file('shop'))), (['vuedeck-door'], False))
+        self.assertEqual((self.docker.names(), os.path.exists(helper.site_file('shop'))), (['burgut-door'], False))
         self.put(release=3)
         self.p.undeploy('shop', False)
-        self.assertEqual((self.docker.names(), self.docker.networks, helper.published(), self.p.look()), (['vuedeck-door'], {}, {}, []))
+        self.assertEqual((self.docker.names(), self.docker.networks, helper.published(), self.p.look()), (['burgut-door'], {}, {}, []))
         self.assertNotIn(('DELETE', '/volumes/vd_shop_data'), self.docker.calls)
         self.put(release=4)
         self.p.undeploy('shop', True)
@@ -276,9 +279,9 @@ class Publishes(unittest.TestCase):
             helper.write(helper.app_file('shop'), json.dumps({**state, 'next': {**state, 'release': 2}}))
             helper.write(helper.site_file('shop'), site.replace('shop-1-', 'shop-2-') if switched else site)
             for i in (1, 2):
-                self.docker.add(f'vd-shop-2-{i}', {'vuedeck.app': 'shop', 'vuedeck.release': '2'}, True)
+                self.docker.add(f'vd-shop-2-{i}', {'burgut.app': 'shop', 'burgut.release': '2'}, True)
             self.p.recover()
-            self.assertEqual(self.docker.names(), [left + '1', left + '2', 'vuedeck-door'])
+            self.assertEqual(self.docker.names(), ['burgut-door', left + '1', left + '2'])
             self.assertEqual((self.p.news['shop']['state'], 'next' in helper.published()['shop']), ('live' if switched else 'failed', False))
 
     def test_counts_visits(self):
@@ -294,12 +297,12 @@ class Publishes(unittest.TestCase):
 
     def test_labels_of_an_image_mean_nothing(self):
         image = helper.pull(WANT)
-        evil = {'vuedeck.door': '1', 'vuedeck.app': 'other', 'com.docker.compose.project': 'vuedeck', 'fine': 'x'}
+        evil = {'burgut.door': '1', 'burgut.app': 'other', 'com.docker.compose.project': 'burgut', 'fine': 'x'}
         helper.pull = lambda d: {**image, 'Config': {'Labels': evil}}
-        self.docker.add('friendly', evil, True)  # somebody started it without VueDeck
+        self.docker.add('friendly', evil, True)  # somebody started it without Burgut
         self.put()
         made = next(x for x in self.docker.all.values() if x['Body'])
-        self.assertEqual(made['Labels'], {'vuedeck.door': '', 'vuedeck.app': 'shop', 'vuedeck.release': '1', 'vuedeck.image': WANT['image'], 'com.docker.compose.project': ''})
+        self.assertEqual(made['Labels'], {'burgut.door': '', 'burgut.app': 'shop', 'burgut.release': '1', 'burgut.image': WANT['image'], 'com.docker.compose.project': ''})
         self.assertEqual(helper.find_door(False), 'id1')
         self.assertEqual(helper.app_of('friendly', evil), None)
         net = next(iter(self.docker.networks.values()))
@@ -313,7 +316,7 @@ class Publishes(unittest.TestCase):
         self.assertIn('not allow', self.put(release=2)['text'])
         with self.assertRaises(PermissionError):
             self.p.undeploy('shop', True)
-        self.assertEqual(self.docker.names(), ['vd-shop-1-1', 'vd-shop-1-2', 'vuedeck-door'])
+        self.assertEqual(self.docker.names(), ['burgut-door', 'vd-shop-1-1', 'vd-shop-1-2'])
 
     def test_only_our_images_go(self):
         dropped, pull = [], helper.pull
@@ -391,7 +394,7 @@ class Publishes(unittest.TestCase):
 
 KEY_A, KEY_B = 'a' * 43, 'b' * 43
 COPY_WISH = {'app': 'shop', 'id': 'b12345678', 'key': KEY_A, 'away': False, 'drop': [], 'look': False}
-LINK = 'https://s3.example.com/mine/x/a.vdb?X-Amz-Signature=1'
+LINK = 'https://s3.example.com/mine/x/a.bgt?X-Amz-Signature=1'
 JOB_WISH = {'app': 'shop', 'id': 'r12345678', 'job': 'clean', 'command': ['ls'], 'minutes': 5, 'hide': []}
 
 
@@ -510,38 +513,40 @@ class CaresFor(unittest.TestCase):
             asked.append((path, body['op'], body.get('n')))
             return says.get(body['op'], {'ok': True})
         real, helper.http.client.HTTPSConnection = helper.http.client.HTTPSConnection, Line
+        lookup, helper.socket.getaddrinfo = helper.socket.getaddrinfo, lambda *_, **__: [(2, 1, 6, '', ('203.0.113.9', 443))]
         sleep, helper.time.sleep = helper.time.sleep, lambda s: None
         helper.load, was, helper.post, helper.PART = lambda: {'url': 'https://deck', 'key': 'k'}, helper.post, post, 5
         try:
             f, storage = self.dir.name + '/x', helper.Away('shop')
             helper.write(f, 'hello')
             says['put'], answers[:] = {'url': LINK}, [(503, b''), (200, b'')]
-            storage.put('a.vdb', f)
-            self.assertEqual(sent, [('s3.example.com', 'PUT', '/mine/x/a.vdb?X-Amz-Signature=1', b'hello')] * 2)
+            storage.put('a.bgt', f)
+            self.assertEqual(sent, [('s3.example.com', 'PUT', '/mine/x/a.bgt?X-Amz-Signature=1', b'hello')] * 2)
             self.assertEqual([a[1] for a in asked], ['put', 'end'])
             for bad in ('http://s3.example.com/x', 'https://s3.example.com/a b', 'https://me@s3.example.com/x', 'file:///etc/passwd', None):
                 says['put'] = {'url': bad}
                 with self.assertRaisesRegex(helper.Failed, 'no link'):
-                    storage.put('a.vdb', f)
+                    storage.put('a.bgt', f)
             says['put'], answers[:] = {'url': LINK}, [(403, b'<Code>AccessDenied</Code>')]
             with self.assertRaisesRegex(helper.Failed, '403 AccessDenied'):
-                storage.put('a.vdb', f)
+                storage.put('a.bgt', f)
             # a large file goes in pieces, and those go away again when one does not arrive
             helper.PART, says['parts'], says['part'] = 2, {'upload': 'u'}, {'url': LINK}
             del sent[:], asked[:]
             answers[:] = [(200, b'')] * 3
-            storage.put('a.vdb', f)
+            storage.put('a.bgt', f)
             self.assertEqual([x[3] for x in sent], [b'he', b'll', b'o'])
             self.assertEqual([a[1:] for a in asked], [('parts', None), ('part', 1), ('part', 2), ('part', 3), ('end', None)])
             answers[:] = [(200, b''), (403, b'')]
             with self.assertRaises(helper.Failed):
-                storage.put('a.vdb', f)
+                storage.put('a.bgt', f)
             self.assertEqual(asked[-1][1], 'stop')
             says['get'], answers[:] = {'url': LINK, 'bytes': 4}, [(200, b'hello')]
             with self.assertRaisesRegex(helper.Failed, 'something else'):
-                storage.get('a.vdb', f)
+                storage.get('a.bgt', f)
         finally:
             helper.http.client.HTTPSConnection, helper.time.sleep, helper.post, helper.PART = real, sleep, was, 64_000_000
+            helper.socket.getaddrinfo = lookup
 
     def test_files_larger_than_the_disk(self):
         real, helper.os.statvfs = helper.os.statvfs, lambda p: type('Disk', (), {'f_blocks': 4, 'f_frsize': 1, 'f_bavail': 10 ** 12})
@@ -579,8 +584,173 @@ class CaresFor(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 helper.do({'action': 'shell', 'id': 'w12345678'}, allow)
 
+    def test_storage_on_this_server_is_refused(self):
+        found = {'s3.example.com': '203.0.113.9', 'inside.example.com': '10.0.0.5', 'evil.example.com': '127.0.0.1', 'meta.example.com': '169.254.169.254', 'six.example.com': 'fe80::1', 'map.example.com': '::ffff:127.0.0.1'}
+        lookup, helper.socket.getaddrinfo = helper.socket.getaddrinfo, lambda name, *_, **__: [(2, 1, 6, '', (found[name], 443))]
+        here = False
+        helper.load = lambda: {'url': 'https://deck', 'key': 'k', 'storage_here': here}
+        try:
+            for ok in ('s3.example.com', 'inside.example.com:9000'):
+                helper.far_away(ok)
+            for bad in ('localhost', 's3.localhost:443', 'evil.example.com', 'meta.example.com', 'six.example.com', 'map.example.com'):
+                with self.assertRaises(helper.Failed, msg=bad):
+                    helper.far_away(bad)
+            here = True  # root of this server allowed a storage here
+            helper.far_away('s3.localhost')
+        finally:
+            helper.socket.getaddrinfo = lookup
 
-KEEP_NAME = '20261220T060000Z-' + 'a' * 32 + '.vdb'
+    def test_a_restore_larger_than_the_disk(self):
+        path = helper.copy_file('shop', helper.pack('shop', KEY_A)['name'])
+        room, helper.room_left = helper.room_left, lambda: 3
+        try:
+            with self.assertRaisesRegex(helper.Failed, 'larger than the room'):
+                helper.fill('new', {'data': '/var/data'}, path, KEY_A)
+        finally:
+            helper.room_left = room
+        self.assertEqual(helper.look_in(path, KEY_A), (4, 5))  # reading it back needs no room
+
+    def test_devices_in_a_backup(self):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode='w') as t:
+            for name, kind in (('data', tarfile.DIRTYPE), ('data/disk', tarfile.CHRTYPE), ('data/pipe', tarfile.FIFOTYPE)):
+                m = tarfile.TarInfo(name)
+                m.type = kind
+                t.addfile(m)
+        b.seek(0)
+
+        def folder_of(cid, path):
+            with tarfile.open(fileobj=io.BytesIO(b.getvalue()), mode='r|') as src:
+                for m in src:
+                    yield src, m
+        helper.folder_of = folder_of
+        path = helper.copy_file('shop', helper.pack('shop', KEY_A)['name'])
+        helper.fill('new', {'data': '/var/data'}, path, KEY_A)
+        self.assertEqual(list(self.filled['/var/data']), ['.'])
+
+    def test_few_copies_stay_here(self):
+        folder = self.dir.name + '/backups/shop'
+        os.makedirs(folder)
+        names = [f'2026122{i}T060000Z-' + 'a' * 32 + '.bgt' for i in range(6)]
+        for i, n in enumerate(names):
+            helper.write(f'{folder}/{n}', 'x')
+            if i != 1:  # this one never reached the storage
+                helper.write(f'{folder}/{n}.away', '')
+        helper.trim('shop')
+        self.assertEqual(sorted(x for x in os.listdir(folder) if x.endswith('.bgt')), [names[1]] + names[3:])
+
+    def test_old_copies_go_also_when_the_storage_fails(self):
+        old = ['20261201T080000Z-' + '1' * 32 + '.bgt', '20261202T080000Z-' + '2' * 32 + '.bgt']
+        for name in old:
+            helper.write(helper.copy_file('shop', name), 'x')
+        kept = helper.pack, helper.Away
+
+        class Away:
+            def __init__(self, app):
+                pass
+
+            def put(self, name, path):
+                raise helper.Failed('The storage is too slow.')
+        helper.pack, helper.Away = (lambda app, key: {'name': '20261203T080000Z-' + '3' * 32 + '.bgt'}), Away
+        try:
+            made = helper.Publisher().backup({'app': 'shop', 'id': 'b1', 'key': 'k' * 43, 'away': True, 'look': True, 'drop': old})
+        finally:
+            helper.pack, helper.Away = kept
+        self.assertEqual((made['dropped'], made['text'], made.get('away')), (old, 'The storage is too slow.', None))
+        self.assertFalse(any(os.path.exists(helper.copy_file('shop', n)) for n in old))
+
+    def test_jobs_that_wait(self):
+        helper.load = lambda: {'allow': ['publish']}
+        go, ran = __import__('threading').Event(), []
+        real, helper.run_job = helper.run_job, lambda t: go.wait(10) and ran.append(t['id']) or {}
+        p = helper.Publisher()
+        try:
+            for i in range(helper.AT_ONCE + helper.WAITING):
+                p.take('job', {**JOB_WISH, 'id': f'r{i:08}'})
+            with self.assertRaisesRegex(ValueError, 'Too many jobs'):
+                p.take('job', {**JOB_WISH, 'id': 'r99999999'})
+            go.set()
+            for _ in range(100):
+                if len(ran) == helper.AT_ONCE + helper.WAITING and not p.jobs:
+                    break
+                time.sleep(0.05)
+            self.assertEqual((len(ran), p.jobs), (helper.AT_ONCE + helper.WAITING, 0))
+            p.take('job', {**JOB_WISH, 'id': 'r99999999'})  # room again
+        finally:
+            go.set()
+            helper.run_job = real
+
+    def test_no_job_without_the_firewall_rules(self):
+        helper.GUARD = self.dir.name + '/none'
+        try:
+            with self.assertRaisesRegex(helper.Failed, 'firewall'):
+                helper.run_job(JOB_WISH)
+            os.utime(GUARD.name, (time.time() - 600, time.time() - 600))
+            helper.GUARD = GUARD.name
+            self.assertEqual(helper.guard_state(), 'old')
+        finally:
+            helper.GUARD = GUARD.name
+            os.utime(GUARD.name)
+
+
+def release_file(files, top='burgut/'):
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode='w:gz') as t:
+        for name, data, kind in files:
+            m = tarfile.TarInfo(top + name)
+            m.type = kind
+            if kind == tarfile.SYMTYPE:
+                m.linkname = '/etc/shadow'
+            else:
+                m.size = len(data)
+            t.addfile(m, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+    return b.getvalue()
+
+
+GOOD_HELPER = b"VERSION = '9.9.9'\nprint('hi')\n"
+
+
+class Updates(unittest.TestCase):
+    """The helper takes a new version only from a release whose SHA-256 sum is right, and only two files of it."""
+    def test_takes_two_files(self):
+        data = release_file([('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE), ('helper/install.sh', b'echo ok', tarfile.REGTYPE), ('console/src/x.js', b'x', tarfile.REGTYPE)])
+        sum_ = __import__('hashlib').sha256(data).hexdigest()
+        self.assertEqual(helper.from_release(data, sum_), {'helper/helper.py': GOOD_HELPER, 'helper/install.sh': b'echo ok'})
+        self.assertEqual(set(helper.from_release(release_file([('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], top=''), None)), set(helper.TAKE))
+        with self.assertRaisesRegex(SystemExit, 'SHA-256'):
+            helper.from_release(data, '0' * 64)
+        with self.assertRaisesRegex(SystemExit, 'SHA-256'):
+            helper.from_release(data + b'x', sum_)
+
+    def test_strange_releases(self):
+        for files, why in (([('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE)], 'no helper'),
+                           ([('helper/helper.py', b'', tarfile.SYMTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], 'strange'),
+                           ([('helper/helper.py', b'def (', tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], 'damaged'),
+                           ([('helper/helper.py', b'print(1)', tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], 'no version'),
+                           ([('helper/helper.py', b'#' * 700_000, tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], 'strange'),
+                           ([('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE), ('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)], 'strange')):
+            with self.assertRaisesRegex(SystemExit, why):
+                helper.from_release(release_file(files), None)
+        with self.assertRaisesRegex(SystemExit, 'not a release'):
+            helper.from_release(b'nothing', None)
+
+    def test_a_release_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = release_file([('helper/helper.py', GOOD_HELPER, tarfile.REGTYPE), ('helper/install.sh', b'', tarfile.REGTYPE)])
+            with open(d + '/r.tar.gz', 'wb') as f:
+                f.write(data)
+            self.assertEqual(helper.release(d + '/r.tar.gz'), (data, None))
+            with open(d + '/r.tar.gz.sha256', 'w') as f:
+                f.write(__import__('hashlib').sha256(data).hexdigest() + '  r.tar.gz\n')
+            got = helper.release(d + '/r.tar.gz')
+            self.assertEqual(helper.from_release(*got)['helper/helper.py'], GOOD_HELPER)
+            with open(d + '/r.tar.gz.sha256', 'w') as f:
+                f.write('nonsense')
+            with self.assertRaisesRegex(SystemExit, 'no SHA-256'):
+                helper.release(d + '/r.tar.gz')
+
+
+KEEP_NAME = '20261220T060000Z-' + 'a' * 32 + '.bgt'
 
 
 if __name__ == '__main__':

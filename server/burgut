@@ -1,34 +1,35 @@
 #!/usr/bin/env bash
-# The "vuedeck" command, on the server VueDeck runs on.
+# The "burgut" command, on the server Burgut runs on.
 set -euo pipefail
+GOT=
 deck() { docker compose run --rm --no-deps -T console node --no-warnings bin/deck.js "$@"; }
 
 # Takes the program from a folder or a .tar.gz. When the new one does not start, the old program and its data come back.
 update() {
   local from home new old work
   from="$1"; home="$(dirname "$PWD")"; new="$home.new"; old="$home.before"
-  [ "$from" != "$home" ] || { echo "Put the new VueDeck in another folder than $home."; exit 1; }
+  [ "$from" != "$home" ] || { echo "Put the new Burgut in another folder than $home."; exit 1; }
   case "$from/" in "$new/"*) echo "Give $new another name first: that folder is used while updating."; exit 1 ;; esac
   [ -e "$from" ] || { echo "There is no $from."; exit 1; }
   rm -rf "$new"; mkdir -m 755 "$new"
   if [ -d "$from" ]; then cp -a "$from/." "$new/"; else tar -xzf "$from" -C "$new" --no-same-owner || { rm -rf "$new"; echo "$from is not a folder or a .tar.gz."; exit 1; }; fi
   if [ ! -f "$new/server/compose.yaml" ]; then # an archive often has one folder around everything
     work="$(find "$new" -mindepth 3 -maxdepth 3 -path '*/server/compose.yaml' | head -1)"
-    [ -n "$work" ] || { rm -rf "$new"; echo "There is no VueDeck in $1."; exit 1; }
+    [ -n "$work" ] || { rm -rf "$new"; echo "There is no Burgut in $1."; exit 1; }
     mv "$(dirname "$(dirname "$work")")" "$new.in"; rm -rf "$new"; mv "$new.in" "$new"
   fi
   chown -R root:root "$new" # root runs it, so nobody else may change it
   cp -p .env "$new/server/.env"
   [ ! -f compose.override.yaml ] || cp -p compose.override.yaml "$new/server/"
-  chmod 755 "$new/server/vuedeck"
-  echo "Building the new version. VueDeck goes on meanwhile."
-  docker tag vuedeck-console:latest vuedeck-console:before
-  (cd "$new/server" && docker compose build -q) || { rm -rf "$new"; docker tag vuedeck-console:before vuedeck-console:latest; echo "It could not be built. Nothing has changed."; exit 1; }
-  docker compose exec -T console node --no-warnings bin/deck.js copy || { rm -rf "$new"; docker tag vuedeck-console:before vuedeck-console:latest; echo "A copy of the data could not be made. Nothing has changed."; exit 1; }
+  chmod 755 "$new/server/burgut"
+  echo "Building the new version. Burgut goes on meanwhile."
+  docker tag burgut-console:latest burgut-console:before
+  (cd "$new/server" && docker compose build -q) || { rm -rf "$new"; docker tag burgut-console:before burgut-console:latest; echo "It could not be built. Nothing has changed."; exit 1; }
+  docker compose exec -T console node --no-warnings bin/deck.js copy || { rm -rf "$new"; docker tag burgut-console:before burgut-console:latest; echo "A copy of the data could not be made. Nothing has changed."; exit 1; }
   rm -rf "$old"; mv "$home" "$old"; mv "$new" "$home"
   cd "$home/server"; . ./address.sh
   if start_new; then
-    echo "VueDeck is up to date. The version before is in $old. On each server you watch, run: sudo vuedeck-helper update"
+    echo "Burgut is up to date. The version before is in $old. On each server you watch, run: sudo burgut-helper update"
     return
   fi
   echo "The new version did not start. Going back."
@@ -36,9 +37,9 @@ update() {
   docker compose stop console || true
   rm -rf "$new"; mv "$home" "$new"; mv "$old" "$home"
   cd "$home/server"; . ./address.sh
-  docker tag vuedeck-console:before vuedeck-console:latest # building it again could fail too
+  docker tag burgut-console:before burgut-console:latest # building it again could fail too
   deck back || echo "The copy of the data could not be put back."
-  { docker compose up -d --wait && start_new; } || docker compose up -d --wait || { echo "VueDeck does not start. The new version is in $new, and this is the old one."; exit 1; }
+  { docker compose up -d --wait && start_new; } || docker compose up -d --wait || { echo "Burgut does not start. The new version is in $new, and this is the old one."; exit 1; }
   echo "The old version runs again, with its data. The one that failed is in $new."; exit 1
 }
 
@@ -53,7 +54,7 @@ restore() {
     sed -i "s|^DECK_SECRET=.*|DECK_SECRET=$secret|" .env
     if docker compose up -d --wait; then
       rm .env.before; wake_helper
-      echo "VueDeck is back as it was when this backup was made. Sign in with your passkey, at the same address as then. People and passkeys are also as they were then: look at the Team page, and remove again who may not come in."; return
+      echo "Burgut is back as it was when this backup was made. Sign in with your passkey, at the same address as then. People removed since then stay removed; the list above shows who can sign in. Invite again who joined after the backup."; return
     fi
     mv .env.before .env; docker compose stop console; deck back
   fi
@@ -74,22 +75,26 @@ main() {
       write_address "$new"
       if ! docker compose up -d --wait; then
         mv .env.before .env; docker compose up -d --wait
-        echo "That did not work. VueDeck is back at its old address."; exit 1
+        echo "That did not work. Burgut is back at its old address."; exit 1
       fi
       rm .env.before
       wake_helper
       docker compose exec -T console node --no-warnings bin/deck.js moved "$3"
-      echo "Invite the others again on the Team page. On each server you watch run: sudo vuedeck-helper url $new" ;;
+      echo "Invite the others again on the Team page. On each server you watch run: sudo burgut-helper url $new" ;;
+    update:1) # the newest release from GitHub, checked against its SHA-256 sum
+      GOT="$(mktemp -d)"; trap 'rm -rf "$GOT"' EXIT
+      bash ../get.sh --fetch "$GOT/burgut.tar.gz"
+      update "$GOT/burgut.tar.gz" ;;
     update:2) update "$2" ;;
     backup:2)
       [ ! -e "$2" ] || { echo "$2 is already there."; exit 1; }
       local name; mkdir -p "$2"; chmod 700 "$2"
-      name="$({ docker compose exec -T console node --no-warnings bin/deck.js backup > "$2/part"; } 2>&1)" && [[ "$name" == *.vdb ]] || { rm -rf "$2/part"; echo "The backup could not be made. $name"; exit 1; }
+      name="$({ docker compose exec -T console node --no-warnings bin/deck.js backup > "$2/part"; } 2>&1)" && [[ "$name" =~ ^[A-Za-z0-9._-]+\.bgt$ ]] && [[ "$name" != .* ]] || { rm -rf "$2/part"; echo "The backup could not be made. $name"; exit 1; }
       mv "$2/part" "$2/$name"; echo "$2/$name" ;;
     restore:2) restore "$2" ;;
     status:1) docker compose ps ;;
     log:1) docker compose logs --tail 100 ;;
-    *) printf 'Use:\n  sudo vuedeck owner you@example.com                      a link to come in as an owner, also when every passkey is lost\n  sudo vuedeck address deck.example.com you@example.com   move VueDeck to another address\n  sudo vuedeck update new-folder                          take a newer VueDeck; the old one comes back when it does not start\n  sudo vuedeck backup new-folder                         write an encrypted backup of VueDeck itself\n  sudo vuedeck restore file.vdb                          put one back; it asks for the backup key\n  sudo vuedeck status\n  sudo vuedeck log\n'; exit 1 ;;
+    *) printf 'Use:\n  sudo burgut owner you@example.com                      a link to come in as an owner, also when every passkey is lost\n  sudo burgut address deck.example.com you@example.com   move Burgut to another address\n  sudo burgut update                                     take the newest release; the old one comes back when it does not start\n  sudo burgut update folder-or-file.tar.gz               take a version you have\n  sudo burgut backup new-folder                         write an encrypted backup of Burgut itself\n  sudo burgut restore file.bgt                          put one back; it asks for the backup key\n  sudo burgut status\n  sudo burgut log\n'; exit 1 ;;
   esac
 }
 main "$@"

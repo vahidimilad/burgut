@@ -1,9 +1,9 @@
 {
-  "name": "vuedeck-console",
-  "version": "0.3.0",
+  "name": "burgut-console",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
-  "description": "VueDeck: watch your servers and put apps online, from one page.",
+  "description": "Burgut: watch your servers and put apps online, from one page.",
   "engines": {
     "node": ">=22.13"
   },

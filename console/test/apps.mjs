@@ -98,7 +98,7 @@ test('wrong specs are refused in words', async () => {
   const bad = async (spec, more = {}) => { const r = await ask('apps/save', { server: s.id, name: 'shop', spec: { ...SPEC, ...spec }, ...more }); assert.deepEqual([r.status, r.body.error], [400, 'spec'], JSON.stringify(spec)); return r.body.text; };
   for (const image of ['', 'Shop', 'a b', '../x', 'x@sha256:1', 'nginx:1\nx', 'nginx;rm', null]) await bad({ image });
   for (const d of ['shop', 'a.b/c', '1.2.3.4', 'x.example.com:80', 'a{b}.example.com', 'shop.example.com\n{']) assert.match(await bad({ domains: [d] }), /address/);
-  assert.match(await bad({ domains: ['deck.test.example'] }), /VueDeck itself/);
+  assert.match(await bad({ domains: ['deck.test.example'] }), /Burgut itself/);
   for (const name of ['', 'A', '-a', 'a b', 'a/../b', 'x'.repeat(31)]) await bad({}, { name });
   for (const path of ['data', '/a/../b', '/', '/a b', '/a:ro']) await bad({ copies: 1, volumes: [{ name: 'data', path }] });
   assert.match(await bad({ volumes: [{ name: 'data', path: '/data' }] }), /one copy/);
@@ -118,7 +118,7 @@ test('alerts: a copy missing, many failed answers, out of memory; a new release 
   const { put, live, s, copies, mail, clock, ask } = await ready();
   await put();
   await live(1);
-  await live(2); // a release VueDeck does not know
+  await live(2); // a release Burgut does not know
   await s.report({ services: copies(2, 1), apps: [] });
   assert.equal((await ask('server', { id: s.id })).body.report.services.length, 2, 'nothing called gone');
   mail.length = 0;
@@ -135,7 +135,9 @@ test('alerts: a copy missing, many failed answers, out of memory; a new release 
   assert.match(mail.at(-1).text, /shop: \d+% of its answers/);
   mail.length = 0;
   await later({ services: [...copies(2, 1), service('db', { oom: 1, limit: 64 * 1024 ** 2 })] });
-  assert.match(mail[0].text, /db ran out of memory: it needed more than its limit of 64 MB/);
+  assert.match(mail[0].text, /A service ran out of memory\. Open Burgut to see which\./, 'service names come from the server: not in emails');
+  assert.ok(!mail[0].text.includes('db'));
+  assert.ok((await ask('server', { id: s.id })).body.list.some((p) => /db ran out of memory: it needed more than its limit of 64 MB/.test(p.text)), 'but on the page of an owner');
   for (let i = 1; i <= 3; i++) await later({ services: [...copies(2, 1), service('db'), service('loop', { restarts: i })] });
   await later({ services: [...copies(2, 1), service('db'), service('loop', { restarts: 4 })] });
   assert.ok((await ask('server', { id: s.id })).body.list.some((p) => /loop keeps stopping/.test(p.text)));
@@ -220,11 +222,11 @@ volumes: { pg_data: }
 
 test('names that would lead the web server astray, and a registry password for somebody else, are refused', async () => {
   const { ask, s, put, live } = await ready();
-  for (const alias of ['vd-shop-1-1', 'vuedeck-console', 'VUEDECK', 'acme.example.com', 'a b']) {
+  for (const alias of ['vd-shop-1-1', 'burgut-console', 'BURGUT', 'acme.example.com', 'a b']) {
     const r = await ask('apps/save', { server: s.id, name: 'shop', alias, spec: SPEC });
     assert.equal(r.body.error, 'spec', alias);
   }
-  assert.equal((await ask('apps/save', { server: s.id, name: 'vuedeck', spec: SPEC })).body.error, 'spec');
+  assert.equal((await ask('apps/save', { server: s.id, name: 'burgut', spec: SPEC })).body.error, 'spec');
   const id = (await put({ login: { user: 'me', password: 'registry-pass' } })).r.body.id;
   await live(1);
   const moved = await ask('apps/save', { id, spec: { ...SPEC, image: 'evil.example/me/shop:1', login: { user: 'me' } } });
@@ -241,7 +243,7 @@ test('why a release failed is sealed in the database', async () => {
   assert.equal((await ask('app', { id })).body.releases[0].text, 'a line of the log');
 });
 
-test('one server in the wrong hands cannot fill VueDeck or the mailbox', async () => {
+test('one server in the wrong hands cannot fill Burgut or the mailbox', async () => {
   const { s, put, live, ask, store, clock, mail, app } = await ready();
   const id = (await put()).r.body.id, huge = { n: 1e300, wrong: 2 ** 53, bad: 1e18, times: Array(12).fill(2 ** 53) };
   await live(1);
@@ -263,14 +265,16 @@ test('one server in the wrong hands cannot fill VueDeck or the mailbox', async (
   assert.equal((await ask('server', { id: s.id })).body.report.services.length, 200);
   assert.ok((await ask('server', { id: s.id })).body.list.length <= 100);
   assert.ok(store.get('SELECT count(DISTINCT service) n FROM service_readings').n <= 1000);
-  assert.equal(app.room({ path: '/helper/report' }), 16_000, 'a stranger gets no room');
-  assert.equal(app.room({ path: '/api/apps/save', cookies: 'x' }), 16_000);
+  assert.deepEqual(app.room({ path: '/helper/report' }), { most: 4_000, known: false }, 'a stranger gets no room');
+  assert.deepEqual(app.room({ path: '/helper/report', auth: 'Bearer x' }), { most: 4_000, known: false });
+  assert.deepEqual(app.room({ path: '/api/apps/save', cookies: 'x' }), { most: 4_000, known: false });
+  assert.deepEqual(app.room({ path: '/api/invite' }), { most: 8_000, known: false }, 'room for a new passkey');
 });
 
-test('what a Compose file asks for and VueDeck cannot do is refused or said', () => {
+test('what a Compose file asks for and Burgut cannot do is refused or said', () => {
   const read = (more, top = '') => readCompose(`services:\n  a:\n    image: x\n    ${more}\n${top}`, 'shop');
   for (const [more, top] of [['networks: [n]', 'networks: { n: { internal: true } }'], ['networks: [n]', 'networks: { n: { external: true } }'], ['volumes: ["d:/d"]', 'volumes: { d: { external: true } }'], ['volumes: ["d:/d"]', 'volumes: { d: { driver_opts: { type: nfs } } }'],
-    ['volumes: ["d:/d:ro,z"]'], ['environment: { A: "${B:-${C}}" }'], ['environment: { A: "${B:-x$C}" }']]) assert.throws(() => read(more, top), /VueDeck|volume/, more);
+    ['volumes: ["d:/d:ro,z"]'], ['environment: { A: "${B:-${C}}" }'], ['environment: { A: "${B:-x$C}" }']]) assert.throws(() => read(more, top), /Burgut|volume/, more);
   const has = (r, what) => assert.ok(r.notes.some((n) => what.test(n)), `${what} in ${r.notes}`);
   has(read('security_opt: ["seccomp:strict.json"]'), /security_opt/);
   has(read('deploy: { mode: global, resources: { limits: { pids: 5 } } }'), /mode/);

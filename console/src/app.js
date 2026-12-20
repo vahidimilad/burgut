@@ -1,4 +1,4 @@
-/** What VueDeck answers, without the network part (server.js). */
+/** What Burgut answers, without the network part (server.js). */
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -22,7 +22,7 @@ const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
 const VERSIONS = { version: JSON.parse(file('../package.json')).version, helper: /^VERSION = '([\d.]+)'/m.exec(file('../../helper/helper.py'))?.[1] };
 const HELPER = ['/helper/join', '/helper/report', '/helper/next', '/helper/done', '/helper/shell/out', '/helper/shell/in', '/helper/storage'];
 
-export function createApp({ store, keys, origin, now = () => Date.now(), makeTransport, fetchImpl, resolve, work = tmpdir(), secret = '', askStorage }) {
+export function createApp({ store, keys, origin, now = () => Date.now(), makeTransport, fetchImpl, resolve, lookup, work = tmpdir(), secret = '', askStorage }) {
   const allow = createLimiter(now);
   const nonces = createNonces({ keys, now, ms: 10 * MINUTE });
   const settings = createSettings({ store, keys });
@@ -31,7 +31,7 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   /** Emails the owners. */
   async function tell(subject, text) {
     for (const to of access.owners()) {
-      await mail.send(to, `VueDeck: ${subject}`, `${text}\n\nOpen VueDeck: ${origin}\n`).catch((err) => console.error(`email not sent: ${err?.code ?? err?.name ?? 'error'}`));
+      await mail.send(to, `Burgut: ${subject}`, `${text}\n\nOpen Burgut: ${origin}\n`).catch((err) => console.error(`email not sent: ${err?.code ?? err?.name ?? 'error'}`));
     }
   }
   const note = (staff, what, about) => access.note(staff, what, about);
@@ -48,13 +48,13 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const apps = createApps({ store, keys, now, origin, note, resolve, ask: servers.ask, serverOf: servers.serverOf });
   const storage = createStorage({ settings, now, problems, note, copy: store.copy, secret, work, ask: askStorage });
   const care = createCare({ store, keys, now, note, ask: servers.ask, storage, apps: apps.care });
-  const sites = createSites({ store, now, problems, note, fetchImpl });
+  const sites = createSites({ store, now, problems, note, fetchImpl, lookup });
   const sender = createMailRoutes({ settings, mail, note, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
   const access = createAccess({
     store, keys, now, origin, allow, nonces, tell,
     more: {
       ...servers.routes, ...errors.routes, ...sites.routes, ...apps.routes, ...care.routes, ...storage.routes, ...shell.routes,
-      overview: { who: 'all', run: (_, s) => ok({ errors: s.role === 'owner' ? errors.open() : 0, problems: problems.list(), servers: servers.all(), sites: sites.all(), apps: apps.all(), mail: !settings.read('mail') ? 'none' : mail.failed() ? 'failed' : 'ok' }) },
+      overview: { who: 'all', run: (_, s) => ok({ errors: s.role === 'owner' ? errors.open() : 0, problems: problems.list(s.role === 'owner'), servers: servers.all(), sites: sites.all(), apps: apps.all(), mail: !settings.read('mail') ? 'none' : mail.failed() ? 'failed' : 'ok' }) },
       about: { who: 'all', run: () => ok(VERSIONS) },
       mail: { who: 'owner', run: sender.read },
       'mail/save': { who: 'owner', fresh: true, run: sender.save },
@@ -72,11 +72,17 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
     if (path.startsWith('/api/')) return access.handle({ path: path.slice(5), from, cookies, body, net });
     return no(404, 'not_found');
   }
-  /** Big requests only from who may send them: a server with its key, or an owner who is signed in. */
+  /**
+   * How big a request may be, read before anything else. Big ones only from who may send them: a server with its key, or
+   * an owner who is signed in. Who is not known yet gets little, enough for a passkey: that keeps memory for the others.
+   */
   const MOST = { '/helper/report': 400_000, '/helper/done': 400_000, '/helper/shell/out': 400_000, '/helper/storage': 130_000, '/api/apps/save': 130_000, '/api/apps/compose': 130_000 };
+  const STRANGER = 4_000, NEW_PASSKEY = 8_000; // a new passkey can carry a large key, such as RSA from Windows Hello
   function room({ path, auth, cookies }) {
-    const most = Object.hasOwn(MOST, path) ? MOST[path] : 0;
-    return most && (path.startsWith('/helper/') ? servers.knows(auth) : access.isOwner(cookies)) ? most : 16_000;
+    const helper = path.startsWith('/helper/') && servers.knows(auth), owner = !helper && access.isOwner(cookies);
+    if ((helper || owner) && Object.hasOwn(MOST, path) && path.startsWith('/helper/') === helper) return { most: MOST[path], known: true };
+    if (helper || owner || access.isStaff(cookies)) return { most: 16_000, known: true };
+    return { most: path === '/api/invite' ? NEW_PASSKEY : STRANGER, known: false };
   }
   return {
     handle, room,

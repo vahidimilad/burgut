@@ -1,6 +1,7 @@
-# Shared by install.sh and vuedeck. Works in the folder of .env.
+# shellcheck shell=bash
+# Shared by install.sh and burgut. Works in the folder of .env.
 
-# "deck.example.com" becomes "https://deck.example.com"; "localhost" is for a VueDeck without a domain.
+# "deck.example.com" becomes "https://deck.example.com"; "localhost" is for a Burgut without a domain.
 address() {
   local name="${1#https://}"; name="${name%/}"; name="${name,,}"
   [ "$name" != localhost ] || { echo http://localhost:8790; return; }
@@ -14,20 +15,20 @@ address() {
 }
 
 # The helper on this server, if there is one, lets the new web server in to the apps at once.
-wake_helper() { systemctl kill -s HUP vuedeck-helper > /dev/null 2>&1 || true; }
+wake_helper() { systemctl kill -s HUP burgut-helper > /dev/null 2>&1 || true; }
 
 write_address() {
   local web=web; [[ "$1" != http://localhost:* ]] || web=
   { grep -vE '^(DECK_ADDRESS|COMPOSE_PROFILES)=' .env 2>/dev/null || true; printf 'DECK_ADDRESS=%s\nCOMPOSE_PROFILES=%s\n' "$1" "$web"; } > .env.new
   chmod 600 .env.new; mv .env.new .env
-  # Only one web server can have the ports. A helper that runs here made its own while VueDeck had no domain.
-  [ -z "$web" ] || docker rm -f vuedeck-door > /dev/null 2>&1 || true
+  # Only one web server can have the ports. A helper that runs here made its own while Burgut had no domain.
+  [ -z "$web" ] || docker rm -f burgut-door > /dev/null 2>&1 || true
   [ -n "$web" ] || docker compose --profile web rm -sf caddy > /dev/null 2>&1 || true
 }
 
 # Builds and starts the program in this folder. The web server starts again only when its settings changed.
 start_new() {
-  local web="/var/lib/vuedeck/Caddyfile.used"
+  local web="/var/lib/burgut/Caddyfile.used"
   docker compose up -d --build --wait || return 1
   if [ -f "$web" ] && ! cmp -s Caddyfile "$web" && docker compose ps --services | grep -qx caddy; then docker compose up -d --force-recreate --no-deps --wait caddy || return 1; fi
   cp Caddyfile "$web"

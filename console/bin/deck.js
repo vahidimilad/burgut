@@ -1,13 +1,14 @@
-// Run ON THE SERVER, through the "vuedeck" command.
+// Run ON THE SERVER, through the "burgut" command.
 //   owner you@example.com   a link that makes the first owner, or lets an owner back in who lost every passkey
 //   moved you@example.com   the same after the address changed: every passkey belongs to the old address, so all are removed
 //   copy, back              keep the database as it is now; put that copy back
-//   backup                  writes an encrypted backup of VueDeck to the output
-//   restore                 reads "key, new line, backup" and puts it in place; answers with the secret that belongs to it
-import { createReadStream, createWriteStream, renameSync, rmSync } from 'node:fs';
+//   backup                  writes an encrypted backup of Burgut to the output
+//   restore                 reads "key, new line, backup" and puts it in place; answers with the secret that belongs to it,
+//                           and keeps out who was removed after the backup was made
+import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 
-import { makeInvite } from '../src/access.js';
+import { keepOut, makeInvite } from '../src/access.js';
 import { readAddress } from '../src/address.js';
 import { createKeys } from '../src/crypto.js';
 import { cleanEmail } from '../src/limits.js';
@@ -17,7 +18,15 @@ import { openStore } from '../src/store.js';
 
 const [what, typed] = process.argv.slice(2);
 const FILE = process.env.DATABASE ?? '/data/deck.db', KEPT = `${FILE}.before`;
-/** Puts another database in the place of ours. VueDeck must not run. */
+/** The database that ran until now, if there is one that opens. */
+function openLive() {
+  try {
+    return existsSync(FILE) ? openStore(FILE) : null;
+  } catch {
+    return null;
+  }
+}
+/** Puts another database in the place of ours. Burgut must not run. */
 function place(from) {
   for (const x of ['', '-wal', '-shm']) rmSync(FILE + x, { force: true });
   renameSync(from, FILE);
@@ -58,11 +67,18 @@ if (what === 'restore') {
     }
     await new Promise((r) => out.end(r));
     await unlock(locked, plain, key.trim(), typed);
-    const secret = takeSecret(plain); // also checks that it is a whole VueDeck
+    const secret = takeSecret(plain); // also checks that it is a whole Burgut
     const s = openStore(plain);
     for (const table of ['staff_sessions', 'invites']) s.run(`DELETE FROM ${table}`); // what was open then does not open again
+    const who = keepOut(s, openLive()), keys = createKeys(secret);
     s.close();
     place(plain);
+    // The secret goes to the output for the burgut command; what people should read goes to the screen.
+    const emailOf = (p) => { try { return keys.open(p.email, `staff:${p.id}`); } catch { return '(unknown)'; } };
+    console.error('People who can sign in now:');
+    for (const p of who.staff) console.error(`  ${p.role.padEnd(6)}  ${emailOf(p)}  ${p.keys} passkey${p.keys === 1 ? '' : 's'}`);
+    if (who.removed.length) console.error(`Removed after this backup was made, and kept out: ${who.removed.map(emailOf).join(', ')}`);
+    console.error('Whoever joined after this backup was made must be invited again.');
     console.log(secret);
   } catch (err) {
     console.error(`This did not work: ${/gzip|header|not a database|unexpected end|incorrect/i.test(err.message) ? 'the key is wrong, or the file is damaged.' : err.message}`);
@@ -81,7 +97,7 @@ const origin = readAddress(process.env.DECK_ADDRESS), now = () => Date.now();
 const store = openStore(FILE);
 const token = store.together(() => {
   if (what === 'moved') for (const table of ['passkeys', 'recovery', 'staff_sessions', 'invites']) store.run(`DELETE FROM ${table}`);
-  store.run('INSERT INTO log (at, what) VALUES (?, ?)', now(), what === 'moved' ? 'moved VueDeck to a new address' : 'made an owner invitation');
+  store.run('INSERT INTO log (at, what) VALUES (?, ?)', now(), what === 'moved' ? 'moved Burgut to a new address' : 'made an owner invitation');
   return makeInvite({ store, keys: createKeys(process.env.DECK_SECRET), now }, { email, role: 'owner' });
 });
 store.close();

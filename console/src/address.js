@@ -1,4 +1,4 @@
-/** The one address VueDeck is opened at, such as https://deck.example.com. Passkeys belong to it. */
+/** The one address Burgut is opened at, such as https://deck.example.com. Passkeys belong to it. */
 export function readAddress(text) {
   let u;
   try {

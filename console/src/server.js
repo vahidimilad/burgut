@@ -21,7 +21,13 @@ const { handle, room, look, tidy, known } = createApp({ store, keys, origin, wor
 const pages = loadPages(origin);
 
 const ALL_AT_ONCE = 48_000_000; // bytes of unfinished requests; above it new ones are turned away before memory runs out
+const STRANGER_AT_ONCE = 8; // unfinished requests from one address that is not signed in, nor a server with its key
 let reading = 0;
+const strangers = new Map(); // address → requests being read
+// Behind Caddy, which writes this header itself, the last address in it is the visitor's. Without a domain there is no
+// Caddy, and whoever reaches the port could write anything there.
+const proxied = origin.startsWith('https://');
+const addressOf = (req) => (proxied && String(req.headers['x-forwarded-for'] ?? '').split(',').pop().trim()) || req.socket.remoteAddress;
 
 /** The JSON object of a request, or null when it is too big or not one. */
 async function readBody(req, most) {
@@ -53,12 +59,22 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify(body));
   };
   try {
-    const page = req.method === 'GET' && pages.get(path);
+    const page = (req.method === 'GET' || req.method === 'HEAD') && pages.get(path); // Node sends no body for HEAD
     if (page) return res.writeHead(200, page.headers).end(page.body);
-    const body = req.method === 'POST' ? await readBody(req, room({ path, auth: req.headers.authorization, cookies: req.headers.cookie })) : {};
+    const ip = addressOf(req);
+    let body = {};
+    if (req.method === 'POST') {
+      const { most, known: who } = room({ path, auth: req.headers.authorization, cookies: req.headers.cookie });
+      const n = who ? 0 : strangers.get(ip) ?? 0;
+      if (n >= STRANGER_AT_ONCE) return send(429, { error: 'wait' }); // before reading: holding bodies open costs nothing else
+      if (!who) strangers.set(ip, n + 1);
+      try {
+        body = await readBody(req, most);
+      } finally {
+        if (!who) { const left = (strangers.get(ip) ?? 1) - 1; if (left) strangers.set(ip, left); else strangers.delete(ip); }
+      }
+    }
     if (!body) return send(413, { error: 'body' });
-    // Caddy writes this header itself. Without Caddy only this machine can reach us.
-    const ip = String(req.headers['x-forwarded-for'] ?? '').split(',').pop().trim() || req.socket.remoteAddress;
     const answer = await handle({
       method: req.method, path, auth: req.headers.authorization, body, ip, from: req.headers.origin, cookies: req.headers.cookie,
       onGone: (call) => res.on('close', call),
@@ -72,7 +88,7 @@ const server = createServer(async (req, res) => {
   }
 });
 server.requestTimeout = 20_000;
-server.listen(Number(env.PORT ?? 8790), () => console.log(`VueDeck is ready at ${origin}`));
+server.listen(Number(env.PORT ?? 8790), () => console.log(`Burgut is ready at ${origin}`));
 setInterval(() => look().catch((err) => console.error(`look failed ${err?.stack}`)), 60_000).unref();
 setInterval(tidy, 3_600_000).unref();
 process.on('SIGTERM', () => {

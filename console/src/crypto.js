@@ -12,7 +12,7 @@ export const same = (a, b) => a.length === b.length && timingSafeEqual(Buffer.fr
 export function createKeys(secret) {
   const master = Buffer.from(secret ?? '', 'base64');
   if (master.length !== 32) throw new Error('DECK_SECRET must be 32 bytes in base64. The installer makes one.');
-  const derive = (use) => Buffer.from(hkdfSync('sha256', master, 'vuedeck', use, 32));
+  const derive = (use) => Buffer.from(hkdfSync('sha256', master, 'burgut', use, 32));
   const sealing = derive('seal');
   const hashing = derive('hash');
 

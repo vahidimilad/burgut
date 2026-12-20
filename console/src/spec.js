@@ -24,8 +24,8 @@ const list = (v, most, name) => {
 };
 const once = (all, say) => { const twice = all.find((x, i) => all.indexOf(x) !== i); need(twice === undefined, say(twice)); };
 
-/** The web server is in the networks of all apps, so no app may be called what it looks for: VueDeck itself, a copy of another app, or an address. */
-export const isAlias = (v) => typeof v === 'string' && /^(?!vd-|vuedeck)[a-z0-9][a-z0-9_-]{0,62}$/i.test(v);
+/** The web server is in the networks of all apps, so no app may be called what it looks for: Burgut itself, a copy of another app, or an address. */
+export const isAlias = (v) => typeof v === 'string' && /^(?!vd-|burgut)[a-z0-9][a-z0-9_-]{0,62}$/i.test(v);
 /** Where an image comes from: the part before the first / when it looks like an address, else Docker Hub. */
 const registryOf = (image) => { const [first, ...rest] = image.split('/'); return rest.length && /[.:]|^localhost$/.test(first) && first !== 'docker.io' ? first : 'docker.io'; };
 export const isName = (v) => typeof v === 'string' && SLUG.test(v);
@@ -110,8 +110,8 @@ const LOGIN_IN = /:\/\/[^/\s@:]*:[^/\s@]+@|-----BEGIN |password=/i; // a value t
 const LEFT_OUT = ['restart', 'container_name', 'networks', 'logging', 'labels', 'hostname', 'stop_grace_period', 'stop_signal', 'init', 'pull_policy', 'platform', 'healthcheck', 'stdin_open', 'tty', 'read_only', 'cap_drop', 'security_opt', 'pids_limit', 'profiles', 'tmpfs', 'shm_size', 'ulimits'];
 const READ = ['image', 'environment', 'ports', 'expose', 'volumes', 'command', 'depends_on', 'deploy', 'mem_limit', 'cpus', 'scale'];
 const WHY_NOT = {
-  build: 'VueDeck does not build apps, because that can use all memory of a small server. Build the image on your computer or on GitHub and write its name as “image”',
-  env_file: 'VueDeck sees only this file. Write the settings under “environment”', privileged: 'this would give the app the whole server', network_mode: 'this would put the app on the server’s own network',
+  build: 'Burgut does not build apps, because that can use all memory of a small server. Build the image on your computer or on GitHub and write its name as “image”',
+  env_file: 'Burgut sees only this file. Write the settings under “environment”', privileged: 'this would give the app the whole server', network_mode: 'this would put the app on the server’s own network',
 };
 
 const slugOf = (v) => String(v).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^[^a-z]+|-+$/g, '').slice(0, 30).replace(/-+$/, '');
@@ -131,24 +131,24 @@ export function readCompose(source, name) {
   }
   need(file && typeof file === 'object' && file.services && typeof file.services === 'object' && !Array.isArray(file.services), 'This file has no “services”.');
   const others = Object.keys(file).filter((k) => !['services', 'volumes', 'networks', 'version', 'name'].includes(k) && !k.startsWith('x-'));
-  need(!others.length, `VueDeck cannot use “${others[0]}” in a Compose file.`);
+  need(!others.length, `Burgut cannot use “${others[0]}” in a Compose file.`);
   const names = Object.keys(file.services), missing = new Set(), notes = [];
   need(names.length && names.length <= 20, 'Use a file with 1 to 20 services.');
   for (const [kind, all] of [['volume', file.volumes], ['network', file.networks]]) for (const [k, v] of Object.entries(all ?? {})) {
-    need(!v?.external, `The ${kind} ${k} is “external”: it belongs to something else on the server, and VueDeck gives an app only its own.`);
-    need(kind !== 'volume' || !(v?.driver_opts || (v?.driver && v.driver !== 'local')), `The volume ${k} uses a special driver. VueDeck keeps files only on the server itself.`);
-    need(kind !== 'network' || !v?.internal, `The network ${k} is “internal”, so its services cannot reach the internet. VueDeck cannot promise that: all apps can.`);
-    if (kind === 'volume' && v?.name) notes.push(`The volume ${k} starts empty: VueDeck does not take over “${String(v.name).slice(0, 80)}”.`);
+    need(!v?.external, `The ${kind} ${k} is “external”: it belongs to something else on the server, and Burgut gives an app only its own.`);
+    need(kind !== 'volume' || !(v?.driver_opts || (v?.driver && v.driver !== 'local')), `The volume ${k} uses a special driver. Burgut keeps files only on the server itself.`);
+    need(kind !== 'network' || !v?.internal, `The network ${k} is “internal”, so its services cannot reach the internet. Burgut cannot promise that: all apps can.`);
+    if (kind === 'volume' && v?.name) notes.push(`The volume ${k} starts empty: Burgut does not take over “${String(v.name).slice(0, 80)}”.`);
   }
   const nets = new Set(Object.values(file.services).map((s) => (Array.isArray(s?.networks) ? s.networks : Object.keys(s?.networks ?? { default: 1 })).map(String).sort().join(' ')));
-  if (nets.size > 1) notes.push('The services are on different networks in this file. In VueDeck all of them can reach each other. Put them online as separate groups if they must not.');
+  if (nets.size > 1) notes.push('The services are on different networks in this file. In Burgut all of them can reach each other. Put them online as separate groups if they must not.');
   /** Fills in ${NAME:-something}; a name without a value is asked for on the page. */
   const fill = (v) => {
     let empty = false;
     need(String(v ?? '').length <= 20_000, 'A value in this file is too long.');
     const out = String(v ?? '').replace(/\$\$|\$\{([A-Za-z_]\w*)(?:(:?[-?])([^}$]*))?\}|\$([A-Za-z_]\w*)|\$\{/g, (all, a, how, more, b) => {
       if (all === '$$') return '$';
-      need(all !== '${', 'VueDeck cannot read one of the “${…}” in this file. Write the value itself, or only ${NAME} or ${NAME:-value}.');
+      need(all !== '${', 'Burgut cannot read one of the “${…}” in this file. Write the value itself, or only ${NAME} or ${NAME:-value}.');
       if (how?.endsWith('-')) return more;
       missing.add(a ?? b);
       empty = true;
@@ -160,12 +160,12 @@ export function readCompose(source, name) {
     const s = file.services[service], say = (what) => `${service}: ${what}.`;
     need(s && typeof s === 'object', say('there is nothing in it'));
     for (const k of Object.keys(s)) {
-      need(READ.includes(k) || LEFT_OUT.includes(k) || k.startsWith('x-'), say(WHY_NOT[k] ?? `VueDeck cannot use “${k}”`));
+      need(READ.includes(k) || LEFT_OUT.includes(k) || k.startsWith('x-'), say(WHY_NOT[k] ?? `Burgut cannot use “${k}”`));
       if (LEFT_OUT.includes(k) && !['restart', 'container_name', 'networks', 'security_opt', 'init'].includes(k)) notes.push(say(`“${k}” is left out`));
     }
-    need(isAlias(service), say('rename this service. Use letters, numbers, - and _, and do not start with vd- or vuedeck'));
+    need(isAlias(service), say('rename this service. Use letters, numbers, - and _, and do not start with vd- or burgut'));
     need(s.image, say(WHY_NOT.build));
-    if ([s.security_opt ?? []].flat().some((x) => !/^no-new-privileges(:true)?$/.test(x))) notes.push(say('“security_opt” is left out. VueDeck uses its own rules'));
+    if ([s.security_opt ?? []].flat().some((x) => !/^no-new-privileges(:true)?$/.test(x))) notes.push(say('“security_opt” is left out. Burgut uses its own rules'));
     for (const k of Object.keys(s.deploy ?? {})) if (!['replicas', 'resources'].includes(k)) notes.push(say(`“deploy: ${k}” is left out`));
     if (s.deploy?.resources?.reservations) notes.push(say('“reservations” is left out'));
     for (const k of Object.keys(s.deploy?.resources?.limits ?? {})) if (!['memory', 'cpus'].includes(k)) notes.push(say(`the limit “${k}” is left out`));
@@ -193,7 +193,7 @@ export function readCompose(source, name) {
       },
     };
   });
-  for (const a of apps) for (const v of a.spec.volumes) need(apps.every((b) => b === a || !b.spec.volumes.some((x) => x.from === v.from)), `Two services share the volume ${v.from}. VueDeck gives each app its own.`);
+  for (const a of apps) for (const v of a.spec.volumes) need(apps.every((b) => b === a || !b.spec.volumes.some((x) => x.from === v.from)), `Two services share the volume ${v.from}. Burgut gives each app its own.`);
   for (const a of apps) a.spec.volumes = a.spec.volumes.map(({ name: n, path }) => ({ name: n, path }));
   once(apps.map((a) => a.name), (n) => `Two services would both be named ${n}.`);
   const sorted = [];

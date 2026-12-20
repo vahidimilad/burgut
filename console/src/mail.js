@@ -11,7 +11,7 @@ export function createMail({ settings, make = createTransport }) {
       connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000,
     });
     try {
-      await transport.sendMail({ from: { name: 'VueDeck', address: s.from }, to, subject, text });
+      await transport.sendMail({ from: { name: 'Burgut', address: s.from }, to, subject, text });
       failed = false;
       return true;
     } catch (err) {

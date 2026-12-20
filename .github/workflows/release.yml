@@ -1,0 +1,48 @@
+# Push a tag such as v1.2.3 (made with scripts/release.sh) to publish that version.
+# Only the last job may write, and it runs no code from the project or its libraries.
+name: Release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - name: The tag matches the versions in the code
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          grep -q "\"version\": \"$tag\"" console/package.json
+          grep -q "^VERSION = '$tag'" helper/helper.py
+      - run: npm ci --ignore-scripts && npm test
+        working-directory: console
+      - run: python3 helper/test_helper.py
+      - name: Pack
+        run: |
+          name="burgut-$GITHUB_REF_NAME.tar.gz"
+          git archive --format=tar.gz --prefix=burgut/ -o "$name" "$GITHUB_REF_NAME"
+          sha256sum "$name" > "$name.sha256"
+          awk -v v="## $GITHUB_REF_NAME" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          if-no-files-found: error
+          path: |
+            burgut-*.tar.gz
+            burgut-*.tar.gz.sha256
+            notes.md
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: release }
+      - env: { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}" }
+        run: gh release create "$GITHUB_REF_NAME" --repo "$REPO" --title "Burgut $GITHUB_REF_NAME" --notes-file notes.md burgut-*.tar.gz burgut-*.tar.gz.sha256

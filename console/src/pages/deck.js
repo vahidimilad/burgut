@@ -8,10 +8,10 @@ const WORDS = {
   invite: 'This invitation was used or is too old. Ask for a new one.', wait: 'Too many tries. Wait 10 minutes.', role: 'Only an owner can do this.', email: 'Check the email address.',
   gone: 'This is not there any more.', member: 'This person is already on the team.', last_passkey: 'Add another passkey first. Without one you could not sign in.',
   limit: 'Use whole numbers from 10 to 99.', search: 'Use at most 200 characters and 7 days.',
-  name: 'Give it a name.', url: 'Check the address. It looks like https://example.com', most: 'That is the most VueDeck can watch.',
-  silent: 'The server is silent, so it cannot do this now.', not_allowed: 'This server only allows watching. See “What VueDeck may do” on this page.', slow: 'The server did not answer in time. Look at the page again in a minute.', failed: 'The server could not do it.', busy: 'A release of this app is on its way. Wait until it is done.', body: 'This is too much at once.',
+  name: 'Give it a name.', url: 'Check the address. It looks like https://example.com', url_inward: 'That address leads to the machine Burgut runs on, or to its cloud. Burgut does not ask there.', most: 'That is the most Burgut can watch.',
+  silent: 'The server is silent, so it cannot do this now.', not_allowed: 'This server only allows watching. See “What Burgut may do” on this page.', slow: 'The server did not answer in time. Look at the page again in a minute.', failed: 'The server could not do it.', busy: 'A release of this app is on its way. Wait until it is done.', body: 'This is too much at once.',
   care_busy: 'This is already running.',
-  storage_url: 'Check the address. It looks like https://s3.example.com', storage_bucket: 'Check the name of the bucket.', storage_region: 'Check the region. It looks like ca-central-1.', storage_secret: 'Type both keys.', storage_test: 'VueDeck could not write a file there and read it back, so nothing was saved.',
+  storage_url: 'Check the address. It looks like https://s3.example.com', storage_bucket: 'Check the name of the bucket.', storage_region: 'Check the region. It looks like ca-central-1.', storage_secret: 'Type both keys.', storage_test: 'Burgut could not write a file there and read it back, so nothing was saved.',
   shell_off: 'This server does not allow a command window.', shell_busy: 'A command window is already open on this server.', shell_long: 'This is too long.',
   mail_host: 'Check the mail server’s name.', mail_port: 'Check the port. Usually it is 465 or 587.', mail_from: 'Check the sender’s address.', mail_password: 'Type the password.', mail_test: 'The test email could not be sent, so nothing was saved. Check the name, port, user and password.',
 };
@@ -65,7 +65,7 @@ export const step = (work, error) => (e) => void run(e.currentTarget, work, erro
 
 // ---- Signing in ----
 
-const door = (title, ...rest) => $('app').replaceChildren(h('main', { class: 'door' }, h('div', { class: 'word' }, 'VueDeck'), h('h1', {}, title), ...rest));
+const door = (title, ...rest) => $('app').replaceChildren(h('main', { class: 'door' }, h('div', { class: 'word' }, 'Burgut'), h('h1', {}, title), ...rest));
 const showCodes = (codes) => open('Your recovery codes', (close) => [
   h('p', { class: 'mut' }, 'Each one lets you in once if you lose your passkeys. Print them or write them down, and keep them away from your computer. They are shown only now.'),
   h('ul', { class: 'codes' }, codes.map((c) => h('li', {}, c))),
@@ -84,7 +84,7 @@ function signInPage() {
     h('details', {}, h('summary', {}, 'I lost my passkeys'), h('form', { class: 'form', onsubmit: (e) => {
       e.preventDefault();
       void run(e.target.querySelector('button'), async () => { await post('recover', { code: code.value }); await begin(); }, error);
-    } }, field('Recovery code', code), h('button', { class: 'btn' }, 'Use the code'), h('p', { class: 'mut small' }, 'Viewers have no codes: ask an owner for a new invitation. An owner who lost everything can run “vuedeck owner” on the server.'))));
+    } }, field('Recovery code', code), h('button', { class: 'btn' }, 'Use the code'), h('p', { class: 'mut small' }, 'Viewers have no codes: ask an owner for a new invitation. An owner who lost everything can run “burgut owner” on the server.'))));
 }
 
 function addPasskeyPage() {
@@ -145,7 +145,7 @@ async function go() {
   refresh = soon = null;
   const { page, id, more } = place();
   for (const a of document.querySelectorAll('.side nav a')) a.toggleAttribute('aria-current', a.hash === `#${page[0]}`);
-  document.title = `${page[1]} · VueDeck`;
+  document.title = `${page[1]} · Burgut`;
   const main = document.querySelector('main');
   try {
     const { body, again, soon: moving } = await page[2](id, more);
@@ -173,7 +173,7 @@ async function begin() {
   }
   if (me.limited) { me = null; return addPasskeyPage(); }
   $('app').replaceChildren(h('div', { class: 'frame' },
-    h('div', { class: 'side' }, h('div', { class: 'word' }, 'VueDeck'),
+    h('div', { class: 'side' }, h('div', { class: 'word' }, 'Burgut'),
       h('nav', { 'aria-label': 'Pages' }, mine().map(([id, title]) => h('a', { href: `#${id}` }, icon(id), title))),
       h('div', { class: 'who small' }, h('div', {}, me.email), h('div', { class: 'mut' }, me.role === 'owner' ? 'Owner' : 'Viewer'))),
     h('main')));
@@ -231,12 +231,12 @@ const siteRow = (s) => h('a', { class: 'row', href: `#sites/${s.id}` },
 async function overviewPage() {
   const draw = (o) => {
     const name = (id) => [...o.servers, ...o.sites].find((x) => x.id === id)?.name ?? '';
-    const where = (id) => (id === 'vuedeck' ? (owner() ? '#settings' : '#overview') : o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
+    const where = (id) => (id === 'burgut' ? (owner() ? '#settings' : '#overview') : o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
     return [
       o.problems.length ? o.problems.map((p) => h('a', { class: 'plain', href: where(p.about) }, banner(p.text.startsWith(name(p.about)) ? p.text : `${name(p.about)}: ${p.text}`, `Since ${at(p.since)}`)))
         : o.servers.length + o.sites.length ? banner('Everything is running', null, 'blu', 'ok') : null,
       o.errors ? h('a', { class: 'plain', href: '#errors' }, banner(`${many(o.errors, 'kind')} of errors in the logs`, 'Open the Errors page to read them, or mark them as solved.', 'blu', 'info')) : null,
-      o.mail === 'none' && owner() ? banner('VueDeck cannot email you yet', h('span', {}, 'Problems show only here until you ', h('a', { href: '#settings' }, 'set up email'), '.'), 'blu', 'info') : null,
+      o.mail === 'none' && owner() ? banner('Burgut cannot email you yet', h('span', {}, 'Problems show only here until you ', h('a', { href: '#settings' }, 'set up email'), '.'), 'blu', 'info') : null,
       o.mail === 'failed' ? banner('The last email could not be sent', owner() ? h('a', { href: '#settings' }, 'Check the email sender') : 'Tell an owner.') : null,
       h('div', { class: 'cols' },
         card('Servers', o.servers.length ? h('div', { class: 'rows' }, o.servers.map(serverRow)) : empty(h('a', { href: '#servers' }, 'Add your first server'))),
@@ -252,7 +252,7 @@ async function overviewPage() {
 
 const showCommand = (command, name) => open(`Connect ${name}`, (close) => [
   h('p', { class: 'mut' }, 'Sign in to that server and run this. It works once, within an hour.'), h('p', { class: 'link' }, command),
-  h('p', { class: 'mut small' }, 'It installs a small helper that calls VueDeck and opens no port. The helper starts with watching only.'),
+  h('p', { class: 'mut small' }, 'It installs a small helper that calls Burgut and opens no port. The helper starts with watching only.'),
   h('div', { class: 'btns' }, button('Copy', async () => { await navigator.clipboard.writeText(command); say('Copied.'); }), button('Done', () => close(true), 'fill')),
 ]);
 
@@ -271,7 +271,7 @@ async function serversPage(id, service) {
     await showCommand(made.command, called);
     await redraw();
   };
-  const draw = ({ servers }) => h('section', { class: 'card' }, servers.length ? h('div', { class: 'rows' }, servers.map(serverRow)) : empty('No servers yet. A server can be any Linux machine, also the one VueDeck runs on.'));
+  const draw = ({ servers }) => h('section', { class: 'card' }, servers.length ? h('div', { class: 'rows' }, servers.map(serverRow)) : empty('No servers yet. A server can be any Linux machine, also the one Burgut runs on.'));
   const box = h('div', {}, draw(await api('servers')));
   return { body: [heading('Servers', owner() ? button('Add a server', () => void add(), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('servers', { quiet: true }))) };
 }
@@ -333,7 +333,7 @@ async function serverPage(id) {
     if (done) await redraw();
   };
   const remove = async () => {
-    if (!(await sure('Remove this server?', `VueDeck forgets ${s.name}, its graphs and what it knows about the apps there. Nothing on the server changes, so apps on it go on running. To also remove the helper, run there: sudo systemctl disable --now vuedeck-helper`, 'Remove'))) return;
+    if (!(await sure('Remove this server?', `Burgut forgets ${s.name}, its graphs and what it knows about the apps there. Nothing on the server changes, so apps on it go on running. To also remove the helper, run there: sudo systemctl disable --now burgut-helper`, 'Remove'))) return;
     await api('servers/remove', { id });
     location.hash = 'servers';
   };
@@ -344,7 +344,7 @@ async function serverPage(id) {
       now.list.map((p) => banner(p.text, `Since ${at(p.since)}`)),
       !now.joined ? banner('Not connected yet', owner() ? 'Use “Connect again” below for a new command.' : 'An owner has to run a command on it.', 'blu', 'info') : null,
       now.joined && !r ? banner('Waiting for the first report', 'It comes within a minute.', 'blu', 'info') : null,
-      r && owner() && me.helper && r.helper !== me.helper ? banner('The helper on this server is another version', h('span', {}, `It is ${r.helper}; this VueDeck has ${me.helper}. Run there: `, h('b', {}, 'sudo vuedeck-helper update')), 'blu', 'info') : null,
+      r && owner() && me.helper && r.helper !== me.helper ? banner('The helper on this server is another version', h('span', {}, `It is ${r.helper}; this Burgut has ${me.helper}. Run there: `, h('b', {}, 'sudo burgut-helper update')), 'blu', 'info') : null,
       r ? h('div', { class: 'tiles' },
         tile('Processor', percent(r.busy), many(r.cores, 'core'), meter(r.busy, now.limits.busy / 100)),
         tile('Memory', percent(share(r.memory)), `${ram(r.memory.used)} of ${ram(r.memory.total)}`, meter(share(r.memory), now.limits.memory / 100)),
@@ -367,12 +367,12 @@ async function serverPage(id) {
       h('p', { class: 'small' }, h('a', { href: '#servers' }, '‹ Servers')), heading(s.name, serverPill(s)),
       h('div', { class: 'stack' }, top, s.report ? g.parts : null,
         owner() ? h('div', { class: 'cols' },
-          s.report ? card('What VueDeck may do', h('div', { class: 'pad stack' },
+          s.report ? card('What Burgut may do', h('div', { class: 'pad stack' },
             h('p', {}, allowed.length ? `Watch, and: ${allowed.map((a) => ({ logs: 'read and search logs', restart: 'restart services', errors: 'receive errors from the logs', publish: 'put apps online and take care of them', shell: 'open a command window' })[a]).join(', ')}.` : 'Only watch.'),
-            h('p', { class: 'mut small' }, 'Only the server itself can change this, so nobody who gets into VueDeck can. Run this there, and name only what you want:'),
-            h('p', { class: 'link' }, 'sudo vuedeck-helper allow errors logs restart publish'),
+            h('p', { class: 'mut small' }, 'Only the server itself can change this, so nobody who gets into Burgut can. Run this there, and name only what you want:'),
+            h('p', { class: 'link' }, 'sudo burgut-helper allow errors logs restart publish'),
             h('p', { class: 'mut small' }, 'Add the word “shell” only if owners should be able to open a command window, which is full control of this server.'),
-            h('p', { class: 'mut small' }, 'To go back to only watching: sudo vuedeck-helper allow nothing. When “errors” is taken away, VueDeck deletes the errors it has from this server.'))) : null,
+            h('p', { class: 'mut small' }, 'To go back to only watching: sudo burgut-helper allow nothing. When “errors” is taken away, Burgut deletes the errors it has from this server.'))) : null,
           card(['Alarm limits', button('Change', step(limits))], h('div', { class: 'pad stack' }, h('p', {}, `Email at ${s.limits.disk}% disk, ${s.limits.memory}% memory or ${s.limits.busy}% processor.`),
             h('p', { class: 'mut small' }, 'Only when it lasts: 2 minutes for the disk, 10 for memory, 15 for the processor.'))),
           card('This server', h('div', { class: 'pad stack' }, s.report ? h('p', { class: 'mut small' }, `Linux ${s.report.kernel}, helper ${s.report.helper}, last seen ${at(s.seenAt)}`) : null,
@@ -401,8 +401,8 @@ async function errorsPage(id) {
     h('section', { class: 'card' }, a.errors.length ? h('div', { class: 'rows' }, a.errors.map((e) => h('a', { class: 'row', href: `#errors/${e.id}` },
       h('span', { class: 'm' }, h('div', { class: 'code' }, e.text), h('div', { class: 'd' }, `${e.service} on ${e.on} · ${many(e.day, 'time')} in 24 hours · last ${at(e.lastAt)}`)),
       e.back ? pill('Came back', 'red', 'bad') : Date.now() - e.firstAt < 864e5 && e.state === 'open' ? pill('New', 'amb', 'warn') : null)))
-      : empty(errorState !== 'open' ? 'None.' : a.allowed ? 'No errors found.' : 'No server sends errors yet. Run this on a server to allow it: sudo vuedeck-helper allow errors')),
-    h('p', { class: 'mut small' }, 'VueDeck looks for errors in the logs every minute and puts the same ones together. The server hides emails, keys, long numbers and network addresses before sending them. It cannot recognise names. They are deleted after 30 quiet days.'));
+      : empty(errorState !== 'open' ? 'None.' : a.allowed ? 'No errors found.' : 'No server sends errors yet. Run this on a server to allow it: sudo burgut-helper allow errors')),
+    h('p', { class: 'mut small' }, 'Burgut looks for errors in the logs every minute and puts the same ones together. The server hides emails, keys, long numbers and network addresses before sending them. It cannot recognise names. They are deleted after 30 quiet days.'));
   draw(await api('errors', { state: errorState }));
   return { body: [heading('Errors'), box], again: async () => { const was = errorState, a = await post('errors', { state: was, quiet: true }); if (was === errorState) draw(a); } };
 }
@@ -429,7 +429,7 @@ async function errorPage(id) {
 
 async function logsPage() {
   const servers = (await api('servers')).servers.filter((s) => s.report?.allow.includes('logs') && !s.silent);
-  if (!servers.length) return { body: [heading('Logs'), h('section', { class: 'card' }, empty('No server lets VueDeck read its logs now. Run this on a server to allow it: sudo vuedeck-helper allow logs'))] };
+  if (!servers.length) return { body: [heading('Logs'), h('section', { class: 'card' }, empty('No server lets Burgut read its logs now. Run this on a server to allow it: sudo burgut-helper allow logs'))] };
   const error = h('p', { class: 'error', role: 'alert' }), out = h('div', { class: 'stack' });
   const word = h('input', { maxlength: '200', autocomplete: 'off', spellcheck: 'false', placeholder: 'Any word; empty shows everything' });
   const service = h('select', {}), server = h('select', { onchange: () => fill() }, servers.map((s) => h('option', { value: s.id }, s.name)));
@@ -454,7 +454,7 @@ async function logsPage() {
   return { body: [heading('Logs'), h('div', { class: 'stack' },
     h('section', { class: 'card' }, h('form', { class: 'pad', onsubmit: (e) => { e.preventDefault(); void run(e.submitter, look, error); } },
       h('div', { class: 'finder' }, field('Search for', word), field('Server', server), field('Service', service), field('Time', span), h('button', { class: 'btn fill' }, 'Search')), error,
-      h('p', { class: 'mut small under-form' }, 'The server searches its own logs; VueDeck keeps nothing of them. How far back they go depends on the server, and updating a service usually starts a new log.'))), out)] };
+      h('p', { class: 'mut small under-form' }, 'The server searches its own logs; Burgut keeps nothing of them. How far back they go depends on the server, and updating a service usually starts a new log.'))), out)] };
 }
 
 // ---- Websites ----
@@ -469,7 +469,7 @@ const editSite = (s) => open(s ? 'Change the website' : 'Add a website', (close)
 async function sitesPage(id) {
   if (id) return sitePage(id);
   const add = async () => { if (await editSite()) { await new Promise((r) => setTimeout(r, 700)); await redraw(); } };
-  const draw = ({ sites }) => h('section', { class: 'card' }, sites.length ? h('div', { class: 'rows' }, sites.map(siteRow)) : empty('No websites yet. VueDeck asks each one every minute whether it answers.'));
+  const draw = ({ sites }) => h('section', { class: 'card' }, sites.length ? h('div', { class: 'rows' }, sites.map(siteRow)) : empty('No websites yet. Burgut asks each one every minute whether it answers.'));
   const box = h('div', {}, draw(await api('sites')));
   return { body: [heading('Websites', owner() ? button('Add a website', step(add), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('sites', { quiet: true }))) };
 }
@@ -487,7 +487,7 @@ async function sitePage(id) {
   ]);
   await g.start();
   const remove = async () => {
-    if (!(await sure('Remove this website?', `VueDeck stops checking ${s.name} and forgets its graphs. The website itself does not change.`, 'Remove'))) return;
+    if (!(await sure('Remove this website?', `Burgut stops checking ${s.name} and forgets its graphs. The website itself does not change.`, 'Remove'))) return;
     await api('sites/remove', { id });
     location.hash = 'sites';
   };
@@ -523,14 +523,14 @@ async function settingsPage() {
     h('div', { class: 'stack narrow' },
       m.failed ? banner('The last email could not be sent', 'Check the sender below.') : null,
       card('Email', h('form', { class: 'pad form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, save, error); } },
-        h('p', { class: 'mut' }, 'VueDeck writes to every owner when something breaks and when it works again. Use the mail server of your email provider.'),
+        h('p', { class: 'mut' }, 'Burgut writes to every owner when something breaks and when it works again. Use the mail server of your email provider.'),
         h('div', { class: 'two' }, field('Mail server', host), field('Port', port)), h('div', { class: 'two' }, field('User', user), field('Password', password)), field('Sender’s address', from), error,
         h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and send a test'), m.host ? button('Stop sending email', step(stop), 'bad') : null))),
       storage,
       card('Address', h('div', { class: 'pad stack' }, h('p', {}, location.origin),
-        h('p', { class: 'mut small' }, 'To move VueDeck to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo vuedeck-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo vuedeck address new.example.com you@example.com'))),
-      card('Version', h('div', { class: 'pad stack' }, h('p', {}, `VueDeck ${me.version ?? ''}`),
-        h('p', { class: 'mut small' }, 'To update, copy the new VueDeck to a folder on its server and run this. It makes a copy of the data first. If the new version does not start, the old one comes back with its data.'), h('p', { class: 'link' }, 'sudo vuedeck update new-folder')))),
+        h('p', { class: 'mut small' }, 'To move Burgut to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo burgut-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo burgut address new.example.com you@example.com'))),
+      card('Version', h('div', { class: 'pad stack' }, h('p', {}, `Burgut ${me.version ?? ''}`),
+        h('p', { class: 'mut small' }, 'To update, copy the new Burgut to a folder on its server and run this. It makes a copy of the data first. If the new version does not start, the old one comes back with its data.'), h('p', { class: 'link' }, 'sudo burgut update new-folder')))),
   ] };
 }
 
@@ -580,7 +580,7 @@ async function mePage() {
     await redraw();
   };
   const drop = (p) => step(async () => {
-    if (!(await sure('Remove this passkey?', `“${p.label}” no longer opens VueDeck.`, 'Remove'))) return;
+    if (!(await sure('Remove this passkey?', `“${p.label}” no longer opens Burgut.`, 'Remove'))) return;
     await api('keys/remove', { id: p.id });
     await redraw();
   });
@@ -599,4 +599,4 @@ async function mePage() {
 }
 
 if (window.PublicKeyCredential?.parseCreationOptionsFromJSON) void begin();
-else door('This browser is too old', h('p', { class: 'mut' }, 'VueDeck needs passkeys. Use a current version of Chrome, Edge, Firefox or Safari.'));
+else door('This browser is too old', h('p', { class: 'mut' }, 'Burgut needs passkeys. Use a current version of Chrome, Edge, Firefox or Safari.'));

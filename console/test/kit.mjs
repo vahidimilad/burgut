@@ -1,4 +1,4 @@
-/** Shared by the tests: a whole VueDeck without a network, with browsers, passkeys and servers in software. */
+/** Shared by the tests: a whole Burgut without a network, with browsers, passkeys and servers in software. */
 import assert from 'node:assert/strict';
 import { createHash, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 
@@ -45,11 +45,14 @@ export async function make({ resolve, askStorage } = {}) {
       mail.push(m);
     },
   });
-  const fetchImpl = async () => {
+  const fetchImpl = async (url, how) => {
+    web.asked = { url, how };
     if (web.fails) throw Object.assign(new TypeError('fetch failed'), { cause: { code: web.fails } });
     return { status: web.status, body: null };
   };
-  const app = createApp({ store, keys, origin: ORIGIN, now, makeTransport, fetchImpl, resolve, askStorage });
+  const names = new Map(); // host → addresses; any other host is somewhere on the internet
+  const lookup = async (host) => (names.get(host) ?? ['93.184.215.14']).map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+  const app = createApp({ store, keys, origin: ORIGIN, now, makeTransport, fetchImpl, resolve, lookup, askStorage });
   /** A browser with its own cookie. */
   const browser = (ip = '2.2.2.2') => {
     let cookies = '';
@@ -77,6 +80,6 @@ export async function make({ resolve, askStorage } = {}) {
     const report = (more = {}) => call('report', { helper: '0', allow, cores: 2, busy: 0.2, memory: { used: 1, total: 4 }, disk: { used: 2, total: 10 }, came: 10, went: 20, docker: 'yes', services: [], ...more });
     return { id: body.id, code, call, report };
   };
-  return { clock, store, keys, app, mail, web, browser, join, server };
+  return { clock, store, keys, app, mail, web, names, browser, join, server };
 }
 export const service = (name, more = {}) => ({ name, image: 'x', state: 'running', health: '', since: 1, keep: true, busy: 0, memory: 5, limit: 0, ...more });

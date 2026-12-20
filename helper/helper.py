@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""VueDeck helper: runs on a server, tells VueDeck how it is, and does only what this server allows.
+"""Burgut helper: runs on a server, tells Burgut how it is, and does only what this server allows.
 
-It calls VueDeck; nothing can call it, and it opens no port. It reports how the server is. Only when the owner of
-this server allowed it with "vuedeck-helper allow", it also reads and searches the logs of Docker services (logs),
+It calls Burgut; nothing can call it, and it opens no port. It reports how the server is. Only when the owner of
+this server allowed it with "burgut-helper allow", it also reads and searches the logs of Docker services (logs),
 restarts a Docker service (restart), sends the errors it finds in the logs, with personal details hidden (errors), puts
 apps online and takes care of their backups and timed jobs (publish), and opens a command window for an owner (shell).
-VueDeck cannot change this file or its settings. Needs only Python 3.9 or newer, and openssl for backups.
+Burgut cannot change this file or its settings. It is replaced only by "burgut-helper update", which takes it from a
+release on GitHub and checks it there, never from Burgut: a Burgut in the wrong hands cannot get more than this server
+allows. Only the first install ("curl .../helper/install.sh | sudo bash") trusts the Burgut it comes from.
+Needs only Python 3.9 or newer, and openssl for backups.
 """
+import ast
 import base64
 import codecs
 import collections
@@ -14,6 +18,7 @@ import gzip
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import io
 import json
 import os
@@ -26,6 +31,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -33,10 +39,12 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.4.0'
-CONFIG = os.environ.get('VUEDECK_CONFIG', '/etc/vuedeck/helper.json')
-DOCKER = os.environ.get('VUEDECK_DOCKER', '/var/run/docker.sock')
-STATE = os.environ.get('VUEDECK_STATE', '/var/lib/vuedeck')  # what is published here
+VERSION = '0.5.0'
+REPO = os.environ.get('BURGUT_REPO', 'vahidimilad/burgut')  # where releases come from
+GUARD = os.environ.get('BURGUT_GUARD', '/run/burgut-guard')  # written every minute by burgut-guard.service when the firewall rules are in place
+CONFIG = os.environ.get('BURGUT_CONFIG', '/etc/burgut/helper.json')
+DOCKER = os.environ.get('BURGUT_DOCKER', '/var/run/docker.sock')
+STATE = os.environ.get('BURGUT_STATE', '/var/lib/burgut')  # what is published here
 CAN = ('logs', 'restart', 'errors', 'publish', 'shell')
 NEEDS = {'logs': 'logs', 'search': 'logs', 'restart': 'restart', 'deploy': 'publish', 'undeploy': 'publish', 'backup': 'publish', 'job': 'publish', 'shell': 'shell'}  # what each task must be allowed
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
@@ -67,7 +75,7 @@ def clean_url(text):
     return f'{u.scheme}://{u.netloc}'
 
 
-# ---- Talking to VueDeck ----
+# ---- Talking to Burgut ----
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     """The key goes to the one address in the settings and nowhere else."""
@@ -79,7 +87,7 @@ WEB = urllib.request.build_opener(NoRedirect)
 
 
 def post(url, path, body, key=None, timeout=30):
-    headers = {'Content-Type': 'application/json', 'User-Agent': 'vuedeck-helper'}
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'burgut-helper'}
     if key:
         headers['Authorization'] = 'Bearer ' + key
     req = urllib.request.Request(url + path, json.dumps(body).encode(), headers, method='POST')
@@ -354,7 +362,7 @@ def shape(text):
 
 
 class Errors:
-    """Reads what the logs gained since the last time and groups the errors. They wait here until VueDeck has them."""
+    """Reads what the logs gained since the last time and groups the errors. They wait here until Burgut has them."""
     def __init__(self):
         self.since, self.found = time.time(), {}
 
@@ -474,6 +482,10 @@ def report(machine, config, errors, publisher):
             r['services'], r['apps'], r['docker'] = services(), publisher.look(), 'yes'
         except (OSError, RuntimeError, ValueError, http.client.HTTPException):
             r['docker'] = 'failed'
+    if 'publish' in r['allow']:
+        r['guard'] = guard_state()
+        if r['guard'] != 'ok':
+            r['note'] = 'The firewall rules for apps are not in place, so this server starts no apps or jobs. Run there: sudo systemctl start burgut-guard'
     if 'errors' not in r['allow']:
         errors.stop()
     elif r['docker'] == 'yes':
@@ -487,11 +499,11 @@ def report(machine, config, errors, publisher):
 
 # ---- Publishing ----
 
-APP, RELEASE, FROM, DOOR = 'vuedeck.app', 'vuedeck.release', 'vuedeck.image', 'vuedeck.door'
+APP, RELEASE, FROM, DOOR = 'burgut.app', 'burgut.release', 'burgut.image', 'burgut.door'
 SLUG = re.compile(r'[a-z](?:[a-z0-9-]{0,28}[a-z0-9])?')
 # How apps of one group reach each other. The web server is in all these networks, so no app may take a name it looks for:
-# not VueDeck's own, not a copy of another app, and nothing with a dot, such as an address on the internet.
-ALIAS = re.compile(r'(?!(?i:vd-|vuedeck))[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}')
+# not Burgut's own, not a copy of another app, and nothing with a dot, such as an address on the internet.
+ALIAS = re.compile(r'(?!(?i:vd-|burgut))[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}')
 SETTING = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}')
 DOMAIN = re.compile(r'(?=.{4,200}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])')
 WORD = r'[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*'
@@ -501,7 +513,7 @@ FOLDER = re.compile(r'(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+){1,12}')
 CHECK = re.compile(r'/[A-Za-z0-9._~/%?=&-]{0,200}')
 # What most images need to start as root and go on as somebody else. Nothing that reaches outside the container.
 CAPS = ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL', 'NET_BIND_SERVICE', 'SETGID', 'SETUID']
-DOOR_IMAGE, OWN_DOOR, DECK_DOOR, SOCKET = 'caddy:2.11-alpine', 'vuedeck-door', 'vuedeck-caddy-1', 'unix//run/door/admin.sock'
+DOOR_IMAGE, OWN_DOOR, DECK_DOOR, SOCKET = 'caddy:2.11-alpine', 'burgut-door', 'burgut-caddy-1', 'unix//run/door/admin.sock'
 DOOR_FILE = '{\n\tadmin ' + SOCKET + '\n\tmetrics {\n\t\tper_host\n\t}\n}\nimport /etc/caddy/sites/*.caddy\n'
 READY_S, PULL_S = 120, 900
 TIMES = ('0.005', '0.01', '0.025', '0.05', '0.1', '0.25', '0.5', '1', '2.5', '5', '10', '+Inf')
@@ -518,7 +530,7 @@ class Failed(Exception):
 
 
 def wanted(d):
-    """What VueDeck wants published: only what we know, and everything checked. There is no way to ask for folders of
+    """What Burgut wants published: only what we know, and everything checked. There is no way to ask for folders of
     this server, its network, or more rights."""
     def need(ok, what):
         if not ok:
@@ -721,20 +733,20 @@ def make_network(group):
         if err.status != 404:
             raise
         docker('POST', '/networks/create', body={
-            'Name': name, 'Driver': 'bridge', 'Labels': {'vuedeck.group': group},
+            'Name': name, 'Driver': 'bridge', 'Labels': {'burgut.group': group},
             # The rules of guard.sh are for every network card whose name starts with vdn. Linux allows 15 letters.
             'Options': {'com.docker.network.bridge.name': 'vdn' + hashlib.sha256(group.encode()).hexdigest()[:12]}})
         return
-    if 'vuedeck.group' not in (net.get('Labels') or {}):
+    if 'burgut.group' not in (net.get('Labels') or {}):
         raise Failed(f'There is already another network named {name}.')
 
 
 def labels_for(d, image):
-    """Ours, and an empty value for every label of the image that means something to VueDeck or to Docker Compose."""
+    """Ours, and an empty value for every label of the image that means something to Burgut or to Docker Compose."""
     has = (image.get('Config') or {}).get('Labels') or {}
     if len(json.dumps(has)) > 64_000:
         raise Failed('The labels of this image are too long.')
-    return {**{k: '' for k in has if k.lower().startswith(('vuedeck.', 'com.docker.'))}, APP: d['app'], RELEASE: str(d['release']), FROM: d['image']}
+    return {**{k: '' for k in has if k.lower().startswith(('burgut.', 'com.docker.'))}, APP: d['app'], RELEASE: str(d['release']), FROM: d['image']}
 
 
 def create(d, image, i):
@@ -767,7 +779,7 @@ def answers(ip, port, path):
         ends.daemon = True
         ends.start()
         try:
-            c.request('GET', path, headers={'User-Agent': 'VueDeck'})
+            c.request('GET', path, headers={'User-Agent': 'Burgut'})
             status = c.getresponse().status
         finally:
             ends.cancel()
@@ -819,7 +831,7 @@ def spellings(secret):
     return {y for x in plain for y in (x, json.dumps(x)[1:-1], json.dumps(x, ensure_ascii=False)[1:-1], urllib.parse.quote(x, safe=''), urllib.parse.quote(x), urllib.parse.quote_plus(x), repr(x)[1:-1])}
 
 
-# The door is the one web server in front of all apps. On VueDeck's own server it is the one VueDeck uses.
+# The door is the one web server in front of all apps. On Burgut's own server it is the one Burgut uses.
 
 door_lock = threading.Lock()  # a release and the report may both look for it
 
@@ -836,7 +848,7 @@ def look_for_door(make):
         return up and up['Id']
     own = next((c for c in doors if f'/{OWN_DOOR}' in c['Names']), None)
     if doors and not own:
-        raise Failed('The web server of VueDeck does not run.')
+        raise Failed('The web server of Burgut does not run.')
     for folder in ('sites', 'door'):
         os.makedirs(f'{STATE}/{folder}', mode=0o700, exist_ok=True)
     if not own:
@@ -848,7 +860,7 @@ def look_for_door(make):
                 'RestartPolicy': {'Name': 'unless-stopped'}, 'ReadonlyRootfs': True, 'CapDrop': ['ALL'], 'CapAdd': ['NET_BIND_SERVICE'], 'SecurityOpt': ['no-new-privileges:true'],
                 'PidsLimit': 200, 'Memory': 128 * 1024 * 1024, 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
                 'PortBindings': {p: [{'HostPort': p.split('/')[0]}] for p in PORTS},
-                'Binds': [f'{STATE}/Caddyfile:/etc/caddy/Caddyfile:ro', f'{STATE}/sites:/etc/caddy/sites:ro', f'{STATE}/door:/run/door', 'vuedeck-door-data:/data', 'vuedeck-door-config:/config'],
+                'Binds': [f'{STATE}/Caddyfile:/etc/caddy/Caddyfile:ro', f'{STATE}/sites:/etc/caddy/sites:ro', f'{STATE}/door:/run/door', 'burgut-door-data:/data', 'burgut-door-config:/config'],
             }}))
     try:
         docker('POST', f"/containers/{own['Id']}/start", timeout=40)
@@ -945,20 +957,58 @@ def may_publish():
     return 'publish' in load().get('allow', [])
 
 
+GUARD_S = 180
+
+
+def guard_state():
+    """Whether the firewall rules that keep apps away from this server and its private networks were set lately."""
+    try:
+        age = time.time() - os.stat(GUARD).st_mtime
+    except OSError:
+        return 'missing'
+    return 'ok' if age < GUARD_S else 'old'
+
+
+def guarded():
+    state = guard_state()
+    if state != 'ok':
+        raise Failed('The firewall rules for apps are not in place on this server, so nothing is started. Run: sudo systemctl start burgut-guard'
+                     ' and see: journalctl -u burgut-guard' + ('' if state == 'old' else ' (they were never set since the server started)'))
+
+
 # ---- Backups ----
-# One file for each backup: tar, gzip, and then encrypted the way "openssl enc" does it, so it can be opened without VueDeck:
+# One file for each backup: tar, gzip, and then encrypted the way "openssl enc" does it, so it can be opened without Burgut:
 #   openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 -md sha256 -pass file:key.txt -in FILE | tar -xz
 # The end of its name is a keyed sum of the encrypted file. A file that was changed or damaged is never used.
 
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{7,42}')
 KEY = re.compile(r'[A-Za-z0-9_-]{43}')
-COPY = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{32}\.vdb')
+COPY = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{32}\.bgt')
 LINK = re.compile(r'https://([a-z0-9.-]{1,253}(?::\d{1,5})?)(/[\x21-\x7e]{1,6000})')  # to one file in the storage
 FREE, PART = 500_000_000, 64_000_000
 
 
+def far_away(host):
+    """A storage link may not lead to this server itself or to the address where hosting companies hand out a server's
+    keys. A storage on this server is allowed only when its root wrote "storage_here": true in the settings."""
+    name = host.rsplit(':', 1)[0]
+    if load().get('storage_here') is True:
+        return None
+    if name == 'localhost' or name.endswith('.localhost'):
+        raise Failed('Burgut gave a link to this server itself, which is refused.')
+    try:
+        found = {a[4][0] for a in socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        raise Failed('The address of the storage was not found.') from None
+    for a in found:
+        ip = ipaddress.ip_address(a.split('%')[0])
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or (ip.version == 6 and ip.ipv4_mapped and (ip.ipv4_mapped.is_loopback or ip.ipv4_mapped.is_link_local)):
+            raise Failed('Burgut gave a link to this server itself, or to the address of its hosting company, which is refused.')
+    return sorted(found)[0]  # the connection goes to an address that was checked, not to a new answer of the name server
+
+
 def wanted_copy(d):
-    """What VueDeck wants backed up, checked."""
+    """What Burgut wants backed up, checked."""
     def need(ok):
         if not ok:
             raise ValueError('This cannot be backed up.')
@@ -1000,7 +1050,7 @@ class Pace:
 
 
 class Away:
-    """The storage away from this server. VueDeck gives a link for each step, which works for one file and one hour. So
+    """The storage away from this server. Burgut gives a link for each step, which works for one file and one hour. So
     this server never has the login of the storage, and can delete nothing there."""
     def __init__(self, app):
         self.app = app
@@ -1011,7 +1061,7 @@ class Away:
             try:
                 return post(config['url'], '/helper/storage', {'op': op, 'app': self.app, 'name': name, **more}, config['key'], timeout=660)
             except urllib.error.HTTPError as err:
-                raise Failed(f'VueDeck answered {err.code}.') from None
+                raise Failed(f'Burgut answered {err.code}.') from None
         got = thrice(step)
         if got.get('error'):
             raise Failed(str(got['error'])[:300])
@@ -1020,10 +1070,13 @@ class Away:
     def send(self, method, url, want, part=None):
         link = LINK.fullmatch(str(url))
         if not link:
-            raise Failed('VueDeck gave no link to the storage.')
+            raise Failed('Burgut gave no link to the storage.')
+        ip = far_away(link[1])
 
         def step():
-            c = http.client.HTTPSConnection(link[1], timeout=60)
+            c = http.client.HTTPSConnection(link[1], timeout=60)  # the certificate is still checked for the name
+            if ip:
+                c._create_connection = lambda where, *more, **kw: socket.create_connection((ip, where[1]), *more, **kw)
             try:
                 c.request(method, link[2], part.again() if part else None, {'Content-Length': str(part.size)} if part else {})
                 r = c.getresponse()
@@ -1105,16 +1158,29 @@ def copy_file(app, name):
     return f'{STATE}/backups/{app}/{name}'
 
 
+HERE = 3
+
+
+def trim(app):
+    """Copies that are safe in the storage too are kept here only the newest few, also when Burgut never says which can go.
+    Ones that never reached the storage stay: they are the only copy."""
+    folder = os.path.dirname(copy_file(app, 'x'))
+    away = sorted(x for x in os.listdir(folder) if COPY.fullmatch(x) and os.path.exists(f'{folder}/{x}.away'))
+    for name in away[:-HERE]:
+        drop(f'{folder}/{name}')
+        drop(f'{folder}/{name}.away')
+
+
 def openssl(way, key, **pipes):
     try:
-        return subprocess.Popen(['openssl', 'enc', way, '-aes-256-ctr', '-pbkdf2', '-iter', '200000', '-md', 'sha256', '-pass', 'env:VUEDECK_KEY'],
-                                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'VUEDECK_KEY': key}, stderr=subprocess.DEVNULL, **pipes)
+        return subprocess.Popen(['openssl', 'enc', way, '-aes-256-ctr', '-pbkdf2', '-iter', '200000', '-md', 'sha256', '-pass', 'env:BURGUT_KEY'],
+                                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'BURGUT_KEY': key}, stderr=subprocess.DEVNULL, **pipes)
     except FileNotFoundError:
         raise Failed('The program openssl is missing on this server. On Ubuntu or Debian: sudo apt-get install -y openssl') from None
 
 
 def seal_of(path, key):
-    h = hmac.new(b'vuedeck backup ' + key.encode(), digestmod='sha256')
+    h = hmac.new(b'burgut backup ' + key.encode(), digestmod='sha256')
     with open(path, 'rb') as f:
         for b in iter(lambda: f.read(262_144), b''):
             h.update(b)
@@ -1174,7 +1240,7 @@ def pack(app, key):
             if p.wait(60):
                 raise Failed('The backup could not be encrypted.')
             os.fsync(out.fileno())
-        name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{seal_of(part, key)}.vdb"
+        name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{seal_of(part, key)}.bgt"
         if look_in(part, key) != (files, size):
             raise Failed('The new backup cannot be read back.')
         os.replace(part, copy_file(app, name))
@@ -1218,13 +1284,38 @@ def folder_of(cid, path):
         c.close()
 
 
-def inside(path, key):
-    """Every entry of a backup."""
+ENTRIES, READ_S = 5_000_000, 6 * 3600
+
+
+def room_left():
+    """Room for a restore: it goes into Docker's volumes, which are often on another disk than STATE."""
+    where = '/var/lib/docker'
+    try:
+        root = json.loads(docker('GET', '/info')).get('DockerRootDir')
+        if isinstance(root, str) and root.startswith('/'):
+            where = root
+    except (OSError, ValueError, Refused, AttributeError):
+        pass
+    if not os.path.isdir(where):
+        where = STATE
+    disk = os.statvfs(where)
+    return disk.f_bavail * disk.f_frsize - FREE
+
+
+def inside(path, key, most=None):
+    """Every entry of a backup. `most` bytes at most: for a restore, the room the disk has. A file that unpacks into far
+    more than that, or goes on for hours, is refused."""
+    began, n, size = time.monotonic(), 0, 0
     with open(path, 'rb') as f:
         p = openssl('-d', key, stdin=f, stdout=subprocess.PIPE)
         try:
             with gzip.GzipFile(fileobj=p.stdout) as z, tarfile.open(fileobj=z, mode='r|') as src:
                 for m in src:
+                    n, size = n + 1, size + max(0, m.size)
+                    if n > ENTRIES or (most is not None and size > most):
+                        raise Failed('This backup is larger than the room on the disk of this server.' if n <= ENTRIES else 'This backup has too many files.')
+                    if time.monotonic() - began > READ_S:
+                        raise Failed('Reading this backup takes too long.')
                     yield src, m
                     src.members = []
         except (EOFError, OSError, tarfile.TarError, zlib.error) as err:
@@ -1292,13 +1383,13 @@ def fill(cid, where, path, key):
     """Puts a backup into the new folders of a container that was not started yet. `where` is folder → path."""
     now, into = None, None
     try:
-        for src, m in inside(path, key):
+        for src, m in inside(path, key, room_left()):
             name, _, rest = m.name.partition('/')
             if name != now:
                 if into:
                     into.end()
                 now, into = name, Into(cid, where[name]) if name in where else None
-            if not into:
+            if not into or m.ischr() or m.isblk() or m.isfifo():  # devices never come back from a backup
                 continue
             if m.islnk():
                 m.linkname = m.linkname.partition('/')[2]
@@ -1317,7 +1408,7 @@ def drop_volume(app, name):
 
 # ---- Timed jobs ----
 
-JOB, AT_ONCE = 'vuedeck.job', 3
+JOB, AT_ONCE, WAITING = 'burgut.job', 3, 8
 
 
 def wanted_job(d):
@@ -1334,6 +1425,7 @@ def wanted_job(d):
 def run_job(t):
     """Runs a command in a container of its own: the image, settings, folders and limits of the app, but not the name of
     the app on its network, so no visitor ends up in it."""
+    guarded()
     live = next((c for c in of_app(t['app']) if c['State'] in ('running', 'paused')), None)
     if not live:
         raise Failed('The app does not run, so its job cannot.')
@@ -1342,7 +1434,7 @@ def run_job(t):
     quietly(remove, name)  # of a run that was cut off
     cid = json.loads(docker('POST', f'/containers/create?name={name}', timeout=60, body={
         'Image': like['Image'], 'Env': env, 'Cmd': t['command'], 'Healthcheck': {'Test': ['NONE']},
-        'Labels': {**{k: '' for k in like['Config'].get('Labels') or {} if k.lower().startswith(('vuedeck.', 'com.docker.'))}, JOB: t['app']},
+        'Labels': {**{k: '' for k in like['Config'].get('Labels') or {} if k.lower().startswith(('burgut.', 'com.docker.'))}, JOB: t['app']},
         'HostConfig': {
             'NetworkMode': host['NetworkMode'], 'RestartPolicy': {'Name': 'no'}, 'Memory': host['Memory'], 'MemorySwap': host['Memory'], 'NanoCpus': host['NanoCpus'], 'PidsLimit': 512, 'Init': True,
             'CapDrop': ['ALL'], 'CapAdd': CAPS, 'SecurityOpt': ['no-new-privileges:true'], 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '1'}},
@@ -1370,11 +1462,11 @@ class Publisher:
     """Puts one release at a time online. The old one stays until the new one works."""
     def __init__(self):
         self.work, self.news, self.visits, self.said, self.sent = queue.Queue(), {}, Visits(), None, {}
-        self.doing, self.listed, self.slots = set(), [], threading.Semaphore(AT_ONCE)
+        self.doing, self.listed, self.slots, self.jobs = set(), [], threading.Semaphore(AT_ONCE), 0
         self.done, self.lock = json.loads(read(f'{STATE}/ended.json')) if os.path.exists(f'{STATE}/ended.json') else {}, threading.Lock()
 
     def end(self, i, how):
-        """How something ended. It is written down too, because the helper may restart before VueDeck knows."""
+        """How something ended. It is written down too, because the helper may restart before Burgut knows."""
         with self.lock:
             self.done[i] = {'id': i, **how}
             write(f'{STATE}/ended.json', json.dumps(self.done))
@@ -1390,7 +1482,7 @@ class Publisher:
         return [self.done[i] for i in self.listed]
 
     def care(self, run, t):
-        """Runs a backup or a job, and keeps how it ended until VueDeck knows."""
+        """Runs a backup or a job, and keeps how it ended until Burgut knows."""
         try:
             if not may_publish():
                 raise Failed('This server does not allow that any more.')
@@ -1407,20 +1499,24 @@ class Publisher:
             if t['away']:
                 Away(t['app']).put(made['name'], copy_file(t['app'], made['name']))
                 made['away'] = True
+                write(copy_file(t['app'], made['name']) + '.away', '')
+                trim(t['app'])
                 if t['look']:  # now and then the copy away from here is fetched again and read to its end
                     look_in(bring(t, made['name'], again=True), t['key'])
                     made['looked'] = True
-            for name in t['drop']:
-                drop(copy_file(t['app'], name))
-                made['dropped'].append(name)
         except Failed as err:
             made['text'] = str(err)  # it is still good here
         finally:
             drop(copy_file(t['app'], 'fetched'))
+        # Old copies go whatever happened above: a failed check must not keep them for ever.
+        for name in t['drop']:
+            drop(copy_file(t['app'], name))
+            drop(copy_file(t['app'], name) + '.away')
+            made['dropped'].append(name)
         return made
 
     def take(self, action, data):
-        """From VueDeck. A release answers at once, and how it goes is in the reports."""
+        """From Burgut. A release answers at once, and how it goes is in the reports."""
         if action == 'backup':
             t = wanted_copy(data)
             self.doing.add(t['id'])
@@ -1428,10 +1524,18 @@ class Publisher:
             return ''
         if action == 'job':
             t = wanted_job(data)
+            with self.lock:
+                if self.jobs >= AT_ONCE + WAITING:
+                    raise ValueError('Too many jobs are running or waiting on this server, so this one did not start.')
+                self.jobs += 1
 
             def job():
-                with self.slots:
-                    self.care(run_job, t)
+                try:
+                    with self.slots:
+                        self.care(run_job, t)
+                finally:
+                    with self.lock:
+                        self.jobs -= 1
             self.doing.add(t['id'])
             threading.Thread(target=job, daemon=True).start()
             return ''
@@ -1500,7 +1604,7 @@ class Publisher:
                 del self.news[app]
 
     def mend(self, apps):
-        """After an update of VueDeck its web server is a new container that is in none of the networks."""
+        """After an update of Burgut its web server is a new container that is in none of the networks."""
         groups = {a['group'] for a in apps.values() if a.get('domains')}
         if groups:
             join_door(find_door(True), groups)
@@ -1541,6 +1645,8 @@ class Publisher:
         try:
             if not may_publish():
                 raise Failed('This server does not allow publishing any more.')
+            if d['copies']:
+                guarded()
             self.tell(app, n, 'pulling')
             if d['copies']:
                 image = pull(d)
@@ -1552,7 +1658,7 @@ class Publisher:
                 port = port_of(d, image)
             if back:
                 back['path'] = bring(back, back['name'])
-                d['fresh'] = sorted({m.name.partition('/')[0] for _, m in inside(back['path'], back['key'])} & set(was))
+                d['fresh'] = sorted({m.name.partition('/')[0] for _, m in inside(back['path'], back['key'], room_left())} & set(was))
                 if not d['fresh']:
                     raise Failed('This backup has none of the folders that the app keeps now.')
                 d['real'].update({v: f'vd_{app}_{v}_{n}-{os.urandom(4).hex()}' for v in d['fresh']})  # a name that was never used
@@ -1600,7 +1706,7 @@ class Publisher:
         new.pop('fresh', None)
         write(app_file(app), json.dumps(new))
         drop(kept_file(app))
-        quietly(self.saved, back, saved)  # before the rest: VueDeck must know this copy when it hears that the release is live
+        quietly(self.saved, back, saved)  # before the rest: Burgut must know this copy when it hears that the release is live
         self.tell(app, n, 'live')
         for c in before:
             quietly(stop, c['Id'])
@@ -1646,7 +1752,7 @@ class Publisher:
     def tidy(self):
         """Networks nothing uses any more."""
         used = {network_of(a['group']) for a in published().values()}
-        for net in json.loads(docker('GET', f"/networks?{label('vuedeck.group')}")):
+        for net in json.loads(docker('GET', f"/networks?{label('burgut.group')}")):
             if net['Name'] in used:
                 continue
             for cid in json.loads(docker('GET', f"/networks/{net['Name']}")).get('Containers') or {}:
@@ -1710,7 +1816,7 @@ def pty_mode():
 
 
 class Window(threading.Thread):
-    """Carries what is typed and said between VueDeck and a shell. This server also closes it by its own clock."""
+    """Carries what is typed and said between Burgut and a shell. This server also closes it by its own clock."""
     here = threading.Lock()  # one at a time
 
     def __init__(self, data):
@@ -1720,7 +1826,7 @@ class Window(threading.Thread):
             raise ValueError('There is no such window.')
         if not self.here.acquire(blocking=False):
             raise ValueError('A command window is already open on this server.')
-        self.unit, self.typed = f'vuedeck-window-{self.id}', time.monotonic()
+        self.unit, self.typed = f'burgut-window-{self.id}', time.monotonic()
         self.spoke = self.typed
         try:
             self.p = subprocess.Popen(['systemd-run', '--quiet', '--collect', '--pipe', '--wait', f'--unit={self.unit}', '-p', f'RuntimeMaxSec={WINDOW_S}', sys.executable, '-I', os.path.abspath(__file__), 'pty'],
@@ -1735,7 +1841,7 @@ class Window(threading.Thread):
         return post(config['url'], f'/helper/shell/{what}', {'id': self.id, **body}, config['key'], timeout=40)
 
     def listen(self):
-        """What the owner types. When VueDeck is silent, or this server takes the permission back, the window closes."""
+        """What the owner types. When Burgut is silent, or this server takes the permission back, the window closes."""
         fails = 0
         while self.p.poll() is None:
             try:
@@ -1757,7 +1863,7 @@ class Window(threading.Thread):
         quietly(self.p.stdin.close)
 
     def run(self):
-        print('a command window was opened from VueDeck', flush=True)
+        print('a command window was opened from Burgut', flush=True)
         threading.Thread(target=self.listen, daemon=True).start()
         words, out, why = codecs.getincrementaldecoder('utf8')('replace'), self.p.stdout.fileno(), 'The shell ended.'
         try:
@@ -1789,7 +1895,7 @@ class Window(threading.Thread):
 # ---- Tasks ----
 
 def do(task, allowed, publisher=None):
-    """One task from VueDeck. Everything about it is checked here again: VueDeck may be in the wrong hands."""
+    """One task from Burgut. Everything about it is checked here again: Burgut may be in the wrong hands."""
     action, name = task.get('action'), task.get('service')
     if not isinstance(action, str) or NEEDS.get(action) is None or NEEDS[action] not in allowed:
         raise PermissionError('This server does not allow that.')
@@ -1843,7 +1949,7 @@ def tasks(publisher):
 
 
 def run():
-    # VueDeck's own installer says when it replaced its web server, so that the apps behind it are away only for a moment.
+    # Burgut's own installer says when it replaced its web server, so that the apps behind it are away only for a moment.
     os.umask(0o077)
     signal.signal(signal.SIGHUP, lambda *_: threading.Thread(target=wake.set).start())
     publisher = Publisher()
@@ -1860,7 +1966,7 @@ def run():
             publisher.told()
             state = 'connected'
         except urllib.error.HTTPError as err:
-            state = 'VueDeck does not know this server any more. Add it again.' if err.code == 401 else f'VueDeck answered {err.code}'
+            state = 'Burgut does not know this server any more. Add it again.' if err.code == 401 else f'Burgut answered {err.code}'
         except Exception as err:
             state = f'no connection: {type(err).__name__}: {err}'
         if state != said:
@@ -1870,22 +1976,123 @@ def run():
         wake.clear()
 
 
+# ---- Updating itself ----
+# From a release on GitHub, never from Burgut. The release says its own SHA-256 sum, and only two files are taken from it.
+
+TAG, SUM, BIG = re.compile(r'v\d+\.\d+\.\d+'), re.compile(r'[0-9a-f]{64}'), 50_000_000
+TAKE = {'helper/helper.py': 600_000, 'helper/install.sh': 100_000}
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """GitHub sends release files from another address, but always over HTTPS."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith('https://'):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+GITHUB = urllib.request.build_opener(HttpsOnly)
+
+
+def fetch(url, most):
+    try:
+        with GITHUB.open(urllib.request.Request(url, headers={'User-Agent': f'burgut-helper/{VERSION}'}), timeout=60) as r:
+            data = r.read(most + 1)
+    except (OSError, http.client.HTTPException) as err:
+        raise SystemExit(f'Could not download {url}: {err}') from None
+    if len(data) > most:
+        raise SystemExit(f'{url} is larger than a release can be.')
+    return data
+
+
+def from_release(data, want):
+    """The helper and its installer, out of a release file, if it is the one its SHA-256 sum says."""
+    if want is not None and not hmac.compare_digest(hashlib.sha256(data).hexdigest(), want):
+        raise SystemExit('The release does not match its SHA-256 sum. Nothing has changed.')
+    got = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as t:
+            for m in t:
+                parts = m.name.lstrip('./').split('/')
+                inner = '/'.join(parts[-2:])
+                if inner not in TAKE or len(parts) > 3:
+                    continue
+                if not m.isreg() or m.size > TAKE[inner] or inner in got:
+                    raise SystemExit(f'The release has a strange {inner}. Nothing has changed.')
+                got[inner] = t.extractfile(m).read(TAKE[inner] + 1)
+    except (tarfile.TarError, EOFError, OSError, zlib.error):
+        raise SystemExit('That is not a release of Burgut. Nothing has changed.') from None
+    if set(got) != set(TAKE):
+        raise SystemExit('The release has no helper in it. Nothing has changed.')
+    try:
+        ast.parse(got['helper/helper.py'].decode('utf8'))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        raise SystemExit('The helper in the release is damaged. Nothing has changed.') from None
+    if not re.search(rb"^VERSION = '\d+\.\d+\.\d+'$", got['helper/helper.py'], re.M):
+        raise SystemExit('The helper in the release has no version. Nothing has changed.')
+    return got
+
+
+def release(file=None):
+    """The bytes of a release and the SHA-256 sum they must have (None: a file that came without one)."""
+    if file:
+        try:
+            with open(file, 'rb') as f:
+                data = f.read(BIG + 1)
+        except OSError as err:
+            raise SystemExit(f'Cannot read {file}: {err.strerror}')
+        if len(data) > BIG:
+            raise SystemExit(f'{file} is larger than a release can be.')
+        try:
+            with open(file + '.sha256', encoding='utf8') as f:
+                want = (f.read(1000).split() or [''])[0]
+        except FileNotFoundError:
+            print(f'There is no {file}.sha256, so only the file itself is checked.')
+            return data, None
+        if not SUM.fullmatch(want):
+            raise SystemExit(f'{file}.sha256 holds no SHA-256 sum.')
+        return data, want
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', REPO):
+        raise SystemExit('BURGUT_REPO must be like owner/name.')
+    try:
+        tag = json.loads(fetch(f'https://api.github.com/repos/{REPO}/releases/latest', 1_000_000)).get('tag_name')
+    except ValueError:
+        tag = None
+    if not isinstance(tag, str) or not TAG.fullmatch(tag):
+        raise SystemExit(f'Could not find the newest release of {REPO} on GitHub.')
+    base = f'https://github.com/{REPO}/releases/download/{tag}/burgut-{tag}.tar.gz'
+    print(f'Taking the helper of Burgut {tag}.')
+    want = (fetch(base + '.sha256', 1000).decode('utf8', 'replace').split() or [''])[0]
+    if not SUM.fullmatch(want):
+        raise SystemExit('Could not download the SHA-256 sum of the release.')
+    return fetch(base, BIG), want
+
+
+def update(file=None):
+    if os.geteuid() != 0:
+        raise SystemExit('Run it with sudo.')
+    files = from_release(*release(file))
+    with tempfile.TemporaryDirectory(prefix='burgut-') as work:
+        for inner, data in files.items():
+            with os.fdopen(os.open(f'{work}/{inner.split("/")[1]}', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+                f.write(data)
+        return subprocess.run(['bash', f'{work}/install.sh'], env={**os.environ, 'BURGUT_HELPER_FILE': f'{work}/helper.py'}).returncode
+
+
 def main(args):
     what = args[0] if args else ''
     if what == 'run':
         run()
     elif what == 'pty':
         pty_mode()
-    elif what == 'update':
-        with WEB.open(load()['url'] + '/helper/install.sh', timeout=30) as r:
-            script = r.read(200_000)
-        raise SystemExit(subprocess.run(['bash', '-s'], input=script).returncode)
+    elif what == 'update' and len(args) <= 2:
+        raise SystemExit(update(args[1] if len(args) == 2 else None))
     elif what == 'join' and len(args) == 3:
         url = clean_url(args[1])
         try:
             answer = post(url, '/helper/join', {'code': args[2]})
         except urllib.error.HTTPError as err:
-            raise SystemExit('The code was used or is too old. Make a new one in VueDeck.' if err.code == 410 else f'VueDeck answered {err.code}.')
+            raise SystemExit('The code was used or is too old. Make a new one in Burgut.' if err.code == 410 else f'Burgut answered {err.code}.')
         except OSError as err:
             raise SystemExit(f'No connection to {url}: {err}')
         try:
@@ -1896,12 +2103,12 @@ def main(args):
         print(f"Connected to {url} as \"{answer['name']}\".")
     elif what == 'allow' and len(args) > 1 and (args[1:] == ['nothing'] or all(a in CAN for a in args[1:])):
         save({**load(), 'allow': [a for a in CAN if a in args[1:]]})
-        print('VueDeck may now ' + ('only watch.' if args[1:] == ['nothing'] else 'watch, and: ' + ', '.join(a for a in CAN if a in args[1:]) + '.'))
+        print('Burgut may now ' + ('only watch.' if args[1:] == ['nothing'] else 'watch, and: ' + ', '.join(a for a in CAN if a in args[1:]) + '.'))
     elif what == 'url' and len(args) == 2:
         save({**load(), 'url': clean_url(args[1])})
         print('Changed.')
     else:
-        raise SystemExit('Use:\n  vuedeck-helper allow nothing          VueDeck only watches (the start)\n  vuedeck-helper allow errors logs restart publish\n                                        it may also receive errors, read logs, restart services and put apps online; name only what you want\n  vuedeck-helper allow errors logs restart publish shell\n                                        the same, and owners may open a command window, which is full control of this server\n  vuedeck-helper update                 takes the helper that belongs to the VueDeck it is connected to\n  vuedeck-helper url https://...        VueDeck moved to another address')
+        raise SystemExit('Use:\n  burgut-helper allow nothing          Burgut only watches (the start)\n  burgut-helper allow errors logs restart publish\n                                        it may also receive errors, read logs, restart services and put apps online; name only what you want\n  burgut-helper allow errors logs restart publish shell\n                                        the same, and owners may open a command window, which is full control of this server\n  burgut-helper update                 takes the helper of the newest release on GitHub, checked against its SHA-256 sum\n  burgut-helper update file.tar.gz     takes it from a release file (with file.tar.gz.sha256 next to it, if there is one)\n  burgut-helper url https://...        Burgut moved to another address')
 
 
 if __name__ == '__main__':

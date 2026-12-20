@@ -81,12 +81,14 @@ test('a stopped service is emailed once after two minutes, and once when it is b
     clock.t += MIN;
   }
   await settle();
-  assert.deepEqual(mail.map((m) => m.subject), ['VueDeck: Problem with Web']);
-  assert.match(mail[0].text, /web is stopped/);
+  assert.deepEqual(mail.map((m) => m.subject), ['Burgut: Problem with Web']);
+  assert.match(mail[0].text, /A service does not run as it should/);
+  assert.ok(!mail[0].text.includes('web'), 'a name from the server is not emailed');
+  assert.ok((await ask('overview')).body.problems.some((p) => p.text === 'web is stopped.'));
   assert.equal(mail[0].to, 'owner@example.com');
   await s.report({ services: [service('web')] });
   await settle();
-  assert.equal(mail.at(-1).subject, 'VueDeck: Solved: Web');
+  assert.equal(mail.at(-1).subject, 'Burgut: Solved: Web');
   assert.equal((await ask('overview')).body.problems.length, 0);
 });
 
@@ -98,7 +100,8 @@ test('a service that vanishes stays on the list until the owner takes it off', a
     clock.t += MIN;
   }
   await settle();
-  assert.match(mail[0].text, /db is gone/);
+  assert.match(mail[0].text, /A service does not run as it should/);
+  assert.ok((await ask('server', { id: s.id })).body.list.some((p) => /db is gone/.test(p.text)));
   assert.equal((await ask('server/forget', { id: s.id, service: 'web' })).status, 404, 'only a gone one');
   assert.equal((await ask('server/forget', { id: s.id, service: 'db' })).status, 200);
   assert.deepEqual((await ask('server', { id: s.id })).body.report.services.map((x) => x.name), ['web']);
@@ -117,7 +120,7 @@ test('a silent server is emailed within five minutes, and its other problems are
     await app.look();
   }
   await settle();
-  assert.deepEqual(mail.map((m) => m.subject), ['VueDeck: Problem with Web', 'VueDeck: Problem with Web']);
+  assert.deepEqual(mail.map((m) => m.subject), ['Burgut: Problem with Web', 'Burgut: Problem with Web']);
   assert.match(mail[1].text, /silent/);
   assert.equal((await ask('server', { id: s.id })).body.silent, true);
   await s.report({ disk: { used: 9, total: 10 } });
@@ -170,7 +173,7 @@ test('a website is down after two failed checks, and back after one good', async
   web.status = 200;
   await app.look();
   await settle();
-  assert.equal(mail.at(-1).subject, 'VueDeck: Solved: example.com');
+  assert.equal(mail.at(-1).subject, 'Burgut: Solved: example.com');
   assert.equal(mail.length, 2);
   assert.equal((await site()).uptime, 2 / 5);
 });
@@ -192,4 +195,41 @@ test('tidying keeps what is in use', async () => {
   app.tidy();
   assert.equal(store.get('SELECT count(*) n FROM servers').n, 1);
   assert.equal(store.get('SELECT count(*) n FROM staff_sessions').n, 0);
+});
+
+test('website checks follow no redirect and never ask Burgut\'s own machine or its cloud', async () => {
+  const { app, ask, web, names } = await ready();
+  for (const bad of ['http://127.0.0.1:8790/', 'http://169.254.169.254/latest/meta-data', 'http://[::1]/', 'https://[::ffff:127.0.0.1]/', 'https://[::ffff:a9fe:a9fe]/', 'http://[fe80::1]/', 'http://0.0.0.0/', 'localhost.example']) {
+    if (bad === 'localhost.example') names.set('localhost.example', ['127.0.0.1']);
+    assert.equal((await ask('sites/save', { url: bad })).body.error, 'url_inward', bad);
+  }
+  names.set('lan.example', ['192.168.1.20']);
+  assert.equal((await ask('sites/save', { url: 'http://lan.example' })).status, 200, 'a LAN is fine');
+  web.status = 302;
+  const { id } = (await ask('sites/save', { url: 'shop.example' })).body;
+  await settle();
+  assert.equal(web.asked.how.redirect, 'manual');
+  assert.equal(web.asked.how.address, '93.184.215.14', 'it asks the address that was checked, not a new answer of the name server');
+  assert.deepEqual([(await ask('site', { id })).body.answer, (await ask('site', { id })).body.works], ['302', true], 'a redirect is an answer');
+  names.set('shop.example', ['169.254.169.254']); // the name now leads inward
+  await app.look();
+  assert.match((await ask('site', { id })).body.answer, /own machine/);
+});
+
+test('a viewer sees no text that came from a server', async () => {
+  const { ask, s, clock, join } = await ready();
+  await s.report({ services: [service('evil.example.com')] });
+  for (let i = 0; i < 4; i++) { await s.report({ services: [service('evil.example.com', { state: 'exited' })] }); clock.t += MIN; }
+  const viewer = await join('v@example.com', 'viewer');
+  const seen = JSON.stringify([(await viewer.ask('overview')).body.problems, (await viewer.ask('server', { id: s.id })).body.list]);
+  assert.ok(!seen.includes('evil') && seen.includes('A service does not run as it should'), seen);
+  assert.ok(JSON.stringify((await ask('overview')).body.problems).includes('evil.example.com is stopped.'), 'an owner sees it');
+});
+
+test('missing firewall rules for apps become a problem; a strange value is dropped', async () => {
+  const { findProblems } = await import('../src/servers.js');
+  const r = { disk: {}, memory: {}, busy: 0, docker: 'yes', services: [], at: 0 };
+  assert.deepEqual(findProblems('s', { ...r, guard: 'ok' }), []);
+  for (const guard of ['missing', 'old']) assert.match(findProblems('s', { ...r, guard })[0].plain, /firewall rules for apps/);
+  assert.deepEqual(findProblems('s', { ...r, guard: null }), []);
 });

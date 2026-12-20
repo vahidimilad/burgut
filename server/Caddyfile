@@ -17,8 +17,8 @@ import /etc/caddy/sites/*.caddy
 	request_body {
 		max_size 400KB
 	}
-	reverse_proxy vuedeck-console:8790
+	reverse_proxy burgut-console:8790
 	handle_errors {
-		respond "VueDeck does not answer." {err.status_code}
+		respond "Burgut does not answer." {err.status_code}
 	}
 }

@@ -8,7 +8,7 @@ import { cleanWhen, nextAt } from '../src/times.js';
 import { DAY, HOUR, make, MIN, service } from './kit.mjs';
 
 const ZONE = 'America/Toronto';
-const NAME = (n) => `202612${String(n).padStart(2, '0')}T080000Z-${String(n).padStart(32, '0')}.vdb`;
+const NAME = (n) => `202612${String(n).padStart(2, '0')}T080000Z-${String(n).padStart(32, '0')}.bgt`;
 const SPEC = { image: 'me/shop:1', port: 80, domains: [], env: [{ name: 'KEY', value: 'very-secret', secret: true }, { name: 'MODE', value: 'x', secret: false }], volumes: [{ name: 'data', path: '/data' }], copies: 1, memory: 64, cpu: 1, command: [], check: null, login: null };
 
 async function ready({ spec = {}, askStorage } = {}) {
@@ -72,19 +72,22 @@ test('a backup is made when it is due, and the oldest ones go', async () => {
 });
 
 test('a backup that fails, or that nobody speaks about, is told to the owner and over after a good one', async () => {
-  const { ask, give, clock, id, report, care, mail, good } = await ready();
+  const { ask, give, clock, id, report, care, mail, good, again } = await ready();
   await ask('mail/save', { host: 'smtp.example.com', port: 465, user: 'u', password: 'p', from: 'deck@example.com' });
   const one = (await give(() => ask('backups/now', { id }))).r.body.backup;
   assert.equal((await ask('backups/now', { id })).body.error, 'care_busy');
   await report({ care: [{ id: one, state: 'failed', text: 'The disk is full.' }], doing: [] });
   await report();
-  assert.match(mail.at(-1).text, /The last backup of shop failed\. The disk is full\./);
+  assert.match(mail.at(-1).text, /The last backup of shop failed\. Open Burgut to see why\./);
+  assert.ok(!mail.at(-1).text.includes('disk is full'), 'what a server says stays off email');
+  assert.ok((await ask('overview')).body.problems.some((p) => p.text === 'The last backup of shop failed. The disk is full.'), 'an owner sees it on the page');
   const two = (await give(() => ask('backups/now', { id }))).r.body.backup;
   clock.t += 6 * MIN;
   await report({ doing: [two] });
   assert.equal((await care()).backups[0].state, 'running');
   await report({ doing: [] });
   assert.equal((await care()).backups[0].state, 'failed');
+  await again();
   const three = (await give(() => ask('backups/now', { id }))).r.body.backup;
   await report({ care: [good(three, 1)], doing: [] });
   assert.match(mail.at(-1).text, /Over: The last backup of shop failed/);
@@ -116,7 +119,7 @@ test('a server cannot speak about the backups and jobs of another one', async ()
 });
 
 test('jobs: they run when due, never twice at once, and say how they ended', async () => {
-  const { ask, give, app, clock, id, report, care, mail, join, store } = await ready();
+  const { ask, give, app, clock, id, report, care, mail, join, store, again } = await ready();
   await ask('mail/save', { host: 'smtp.example.com', port: 465, user: 'u', password: 'p', from: 'deck@example.com' });
   const save = (more) => ask('jobs/save', { id, name: 'clean-up', command: ['node', 'clean.js', '--key=topsecret'], minutes: 5, when: { every: 'minutes', n: 5, zone: ZONE }, ...more });
   for (const bad of [{ name: 'A b' }, { command: [] }, { command: 'ls' }, { minutes: 0 }, { minutes: 999 }, { when: null }]) assert.equal((await save(bad)).body.error, 'spec', JSON.stringify(bad));
@@ -131,12 +134,14 @@ test('jobs: they run when due, never twice at once, and say how they ended', asy
   await report({ doing: [task.data.id] });
   assert.equal((await give(() => app.look())).task, undefined, 'the first one still runs');
   await report({ care: [{ id: task.data.id, state: 'failed', code: 2, text: 'It ended with code 2.\n\nprivate output' }], doing: [] });
-  assert.match(mail.at(-1).text, /The job clean-up of shop failed\. It ended with code 2\./);
-  assert.ok(!mail.at(-1).text.includes('private output'));
+  assert.match(mail.at(-1).text, /The job clean-up of shop failed\. Open Burgut to see why\./);
+  assert.ok(!mail.at(-1).text.includes('code 2') && !mail.at(-1).text.includes('private output'));
   assert.equal((await care()).jobs[0].runs[0].text, 'It ended with code 2.\n\nprivate output');
   const viewer = await join('viewer@example.com', 'viewer'), seen = JSON.stringify((await viewer.ask('app/care', { id })).body);
   assert.ok(!seen.includes('private output') && !seen.includes('topsecret'));
   for (const p of ['backups/plan', 'backups/now', 'backups/restore', 'jobs/save', 'jobs/run', 'jobs/remove', 'storage', 'storage/key', 'shell/start', 'shell/open', 'shell/read', 'shell/write']) assert.equal((await viewer.ask(p, { id })).body.error, 'role', p);
+  assert.equal((await ask('jobs/remove', { id, job })).body.error, 'fresh');
+  await again();
   assert.equal((await ask('jobs/remove', { id, job })).status, 200);
 });
 
@@ -157,7 +162,7 @@ test('a backup opens again only with its key and when nothing was changed', asyn
   }
 });
 
-test('the storage is tried before it is kept, its secret never comes out, and VueDeck saves itself there every day', async () => {
+test('the storage is tried before it is kept, its secret never comes out, and Burgut saves itself there every day', async () => {
   const files = new Map(), broken = { on: false };
   const askStorage = async (a, method, name, { file, into, query } = {}) => {
     if (broken.on) throw new Error('The storage answered 403 AccessDenied.');
@@ -183,17 +188,17 @@ test('the storage is tried before it is kept, its secret never comes out, and Vu
   clock.t += 25 * HOUR;
   await app.look();
   assert.equal(files.size, 2);
-  assert.ok([...files.keys()].every((k) => /\/mine\/vuedeck\/deck\/\d{8}T\d{6}Z-[0-9a-f]{32}\.vdb$/.test(k)));
+  assert.ok([...files.keys()].every((k) => /\/mine\/burgut\/deck\/\d{8}T\d{6}Z-[0-9a-f]{32}\.bgt$/.test(k)));
   broken.on = true;
   clock.t += 25 * HOUR;
   await app.look();
   await again();
-  assert.match((await ask('overview')).body.problems.map((p) => p.text).join(), /VueDeck itself could not be backed up.*403/);
+  assert.match((await ask('overview')).body.problems.map((p) => p.text).join(), /Burgut itself could not be backed up.*403/);
   clock.t += 2 * HOUR;
   broken.on = false;
   await app.look();
   await again();
-  assert.ok(!(await ask('overview')).body.problems.some((p) => p.about === 'vuedeck'));
+  assert.ok(!(await ask('overview')).body.problems.some((p) => p.about === 'burgut'));
   await report();
   const { task } = await give(() => ask('backups/now', { id }));
   assert.equal(task.data.look, true, 'the first copy there is fetched again');
@@ -202,9 +207,9 @@ test('the storage is tried before it is kept, its secret never comes out, and Vu
   assert.ok(!sent.includes('s3-secret') && !sent.includes(master), 'a server gets neither the login nor the key of all');
 
   // The server asks for each step. The link is for one file of its own app.
-  const door = async (more, who = s) => (await who.call('storage', { app: 'shop', name: NAME(1), ...more })).body, folder = `https://s3.example.com/mine/vuedeck/${s.id}/shop/`;
+  const door = async (more, who = s) => (await who.call('storage', { app: 'shop', name: NAME(1), ...more })).body, folder = `https://s3.example.com/mine/burgut/${s.id}/shop/`;
   const { url } = await door({ op: 'put' });
-  assert.ok(url.startsWith(`${folder}${NAME(1)}?X-Amz-`) && url.includes('X-Amz-Expires=3600') && !url.includes('s3-secret'));
+  assert.ok(url.startsWith(`${folder}${NAME(1)}?X-Amz-`) && url.includes('X-Amz-Expires=900') && !url.includes('s3-secret'));
   assert.deepEqual(await door({ op: 'parts' }), { upload: 'up1' });
   assert.match((await door({ op: 'part', upload: 'up1', n: 2 })).url, /partNumber=2&uploadId=up1/);
   files.set(`${folder}${NAME(1)}`, Buffer.from('0123456789'));
@@ -217,7 +222,7 @@ test('the storage is tried before it is kept, its secret never comes out, and Vu
   assert.equal((await door({ op: 'get' })).bytes, 10);
   for (const op of ['put', 'parts', 'end', 'stop']) assert.ok((await door({ op, upload: 'up1', size: 10 })).error, 'a finished backup is only read');
 
-  // Old ones go from the storage by the hand of VueDeck, and only those beyond the number to keep.
+  // Old ones go from the storage by the hand of Burgut, and only those beyond the number to keep.
   await ask('backups/plan', { id, when: { every: 'day', time: '03:00', zone: ZONE }, keep: 1 });
   await report();
   const two = (await give(() => ask('backups/now', { id }))).task.data;
@@ -273,4 +278,94 @@ test('the command window: a passkey each time, only where the server allows it, 
   assert.equal((await ask('shell/write', { window, text: 'x' })).status, 404);
   const log = (await ask('team')).body.log.map((l) => l.what);
   assert.ok(log.includes('opened a command window') && log.some((l) => l.startsWith('closed the command window after')));
+});
+
+test('a server cannot keep a backup open for links, nor read what is not a good backup', async () => {
+  const gone = [], files = new Map();
+  const askStorage = async (a, method, name, { file, into, query } = {}) => {
+    if (query) return { said: '<UploadId>up1</UploadId>' };
+    if (method === 'HEAD') return { said: '', size: files.get(name)?.length };
+    if (method === 'PUT') files.set(name, readFileSync(file));
+    else if (method === 'GET') writeFileSync(into, files.get(name));
+    else if (method === 'DELETE') { gone.push(name); files.delete(name); }
+    return { said: '' };
+  };
+  const { ask, app, clock, give, id, report, s, care, store, again, good } = await ready({ askStorage });
+  assert.equal((await ask('storage/save', { url: 's3.example.com', bucket: 'mine', region: 'ca-east', user: 'AK', secret: 's3-secret' })).status, 200);
+  await report();
+  const b = (await give(() => ask('backups/now', { id }))).task.data.id;
+  const door = async (more) => (await s.call('storage', { app: 'shop', name: NAME(1), ...more })).body;
+  assert.ok((await door({ op: 'put' })).url);
+  assert.ok((await door({ op: 'put', name: NAME(2) })).error, 'only the file it began with');
+  assert.ok((await door({ op: 'get' })).error, 'not before it is all there');
+  files.set(NAME(1), Buffer.alloc(10));
+  assert.ok(!(await door({ op: 'end', size: 10 })).error);
+  assert.ok((await door({ op: 'get' })).url, 'once it is all there, it may be read back before it counts as good');
+  assert.ok((await door({ op: 'get', name: NAME(3) })).error, 'but nothing else');
+  store.run('UPDATE backups SET links = 2000 WHERE id = ?', b);
+  assert.match((await door({ op: 'part', upload: 'up1', n: 1 })).error, /too many links/);
+  clock.t += 24 * HOUR + MIN;
+  await report({ doing: [b] }); // it says it is still at it
+  await app.look();
+  await again();
+  assert.equal((await care()).backups[0].state, 'failed');
+  assert.match((await care()).backups[0].text, /more than 24 hours/);
+  assert.ok((await door({ op: 'put' })).error, 'over');
+  assert.ok(!(await door({ op: 'stop', upload: 'up1' })).error, 'unfinished parts can still be thrown away');
+  assert.ok((await door({ op: 'stop', upload: 'up1', name: NAME(4) })).error, 'only of its own backup');
+  assert.ok(gone.includes(NAME(1)), 'what it sent leaves the storage');
+
+  // An app removed with its files: its backups leave the storage too.
+  store.run("INSERT INTO backups (id, app, at, state, why, text, name, away) VALUES ('bx', ?, ?, 'good', 'hand', x'00', ?, 1)", id, clock.t, NAME(5));
+  await report({ doing: [] });
+  assert.equal((await give(() => ask('apps/remove', { id, data: true }))).r.status, 200);
+  assert.ok(store.get('SELECT 1 x FROM storage_drops WHERE folder = ? AND name = ?', `${s.id}/shop`, NAME(5)));
+  void good;
+});
+
+test('old good backups stay a week apart, so new ones cannot push all of them out', async () => {
+  const { ask, give, clock, id, report, care, good, again } = await ready();
+  assert.equal((await ask('backups/plan', { id, when: { every: 'day', time: '03:00', zone: ZONE }, keep: 2 })).status, 200);
+  const made = []; // [id, at], oldest first
+  for (let n = 1; n <= 20; n++) {
+    clock.t += DAY;
+    await again();
+    await report();
+    const { task } = await give(() => ask('backups/now', { id }));
+    made.push([task.data.id, clock.t]);
+    await report({ care: [good(task.data.id, n, { dropped: task.data.drop })], doing: [] });
+  }
+  const week = (at) => Math.floor(at / (7 * DAY)), newest = [...made].reverse(), stay = new Set(newest.slice(0, 2).map(([b]) => b));
+  for (let w = 0; w < 4; w++) { const b = newest.find(([, at]) => week(at) === week(clock.t) - w); if (b) stay.add(b[0]); }
+  assert.deepEqual((await care()).backups.map((b) => b.id), newest.filter(([b]) => stay.has(b)).map(([b]) => b), 'the 2 newest, and the newest of each of the weeks before');
+  assert.ok(stay.size >= 4);
+});
+
+test('no good backup for longer than the plan allows is a problem', async () => {
+  const { ask, give, clock, id, report, again } = await ready();
+  assert.equal((await ask('backups/plan', { id, when: { every: 'day', time: '03:00', zone: ZONE }, keep: 2 })).status, 200);
+  const b = (await give(() => ask('backups/now', { id }))).task.data.id;
+  await report({ care: [{ id: b, state: 'good', text: '', name: NAME(1), bytes: 1, files: 1, size: 1, still: 0, away: false }], doing: [] });
+  clock.t += 2 * DAY + HOUR;
+  await report();
+  await again();
+  assert.ok((await ask('overview')).body.problems.some((p) => p.text === 'shop has had no good backup for 2 days.'));
+});
+
+test('the time without a good backup follows the plan: two days for a daily one, two weeks for a weekly one', async () => {
+  for (const [when, quiet, late] of [[{ every: 'day', time: '03:00' }, DAY + 20 * HOUR, 2 * DAY + HOUR], [{ every: 'week', day: 1, time: '03:00' }, 10 * DAY, 15 * DAY]]) {
+    const { ask, give, clock, id, report, again } = await ready();
+    assert.equal((await ask('backups/plan', { id, when: { ...when, zone: ZONE }, keep: 2 })).status, 200);
+    const b = (await give(() => ask('backups/now', { id }))).task.data.id;
+    await report({ care: [{ id: b, state: 'good', text: '', name: NAME(1), bytes: 1, files: 1, size: 1, still: 0, away: false }], doing: [] });
+    const stale = async () => (await ask('overview')).body.problems.some((p) => /no good backup/.test(p.text));
+    clock.t += quiet;
+    await report();
+    await again();
+    assert.equal(await stale(), false, `${when.every}: not yet`);
+    clock.t += late - quiet;
+    await report();
+    await again();
+    assert.equal(await stale(), true, `${when.every}: now`);
+  }
 });
