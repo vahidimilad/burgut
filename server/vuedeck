@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The "vuedeck" command, on the server VueDeck runs on.
+set -euo pipefail
+main() {
+  [ "$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }
+  cd "$(dirname "$(readlink -f "$0")")"
+  . ./address.sh
+  case "${1:-}:$#" in
+    owner:2) docker compose exec -T console node --no-warnings bin/deck.js owner "$2" ;;
+    address:3)
+      local new; new="$(address "$2")"
+      cp -p .env .env.before
+      write_address "$new"
+      if ! docker compose up -d --wait; then
+        mv .env.before .env; docker compose up -d --wait
+        echo "That did not work. VueDeck is back at its old address."; exit 1
+      fi
+      rm .env.before
+      wake_helper
+      docker compose exec -T console node --no-warnings bin/deck.js moved "$3"
+      echo "Invite the others again on the Team page. On each server you watch run: sudo vuedeck-helper url $new" ;;
+    status:1) docker compose ps ;;
+    log:1) docker compose logs --tail 100 ;;
+    *) printf 'Use:\n  sudo vuedeck owner you@example.com                      a link to come in as an owner, also when every passkey is lost\n  sudo vuedeck address deck.example.com you@example.com   move VueDeck to another address\n  sudo vuedeck status\n  sudo vuedeck log\n'; exit 1 ;;
+  esac
+}
+main "$@"

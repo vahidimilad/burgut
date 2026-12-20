@@ -1,0 +1,51 @@
+# VueDeck itself. Only Caddy has ports on the internet. The console never gets Docker's socket.
+name: vuedeck
+
+x-safe: &safe
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 200
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  console:
+    <<: *safe
+    build: { context: .., dockerfile: console/Dockerfile }
+    environment:
+      DECK_ADDRESS: ${DECK_ADDRESS:?run install.sh}
+      DECK_SECRET: ${DECK_SECRET:?run install.sh}
+    ports: ["127.0.0.1:8790:8790"] # only this machine: for a VueDeck without a domain, through an SSH tunnel
+    volumes: [data:/data]
+    networks: { default: { aliases: [vuedeck-console] } } # a name no published app can take
+    tmpfs: [/tmp]
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8790/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 1s
+
+  caddy:
+    <<: *safe
+    profiles: [web] # off without a domain
+    image: caddy:2.11-alpine
+    cap_add: [NET_BIND_SERVICE]
+    labels: [vuedeck.door=1] # the helper on this server also lets published apps in through it
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DECK_ADDRESS: ${DECK_ADDRESS}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /var/lib/vuedeck/sites:/etc/caddy/sites:ro # written by the helper, one file for each app
+      - /var/lib/vuedeck/door:/run/door
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 128m
+
+volumes:
+  data:
+  caddy_data:
+  caddy_config:

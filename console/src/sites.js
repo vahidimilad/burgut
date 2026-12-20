@@ -1,0 +1,111 @@
+/** Asks each website every minute whether it answers. Only the status and the time it took are kept. */
+import { no, ok } from './answers.js';
+import { random } from './crypto.js';
+import { rangeOf, slots, tidyHistory } from './history.js';
+
+const MOST = 50, LONGEST_MS = 10_000, FAILS = 2;
+
+function cleanUrl(v) {
+  if (typeof v !== 'string' || !v.trim() || v.length > 300) return null;
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v.trim()) ? v.trim() : `https://${v.trim()}`);
+    return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password && u.hostname ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+const REASONS = {
+  ENOTFOUND: 'there is no such address', EAI_AGAIN: 'the address could not be looked up', ECONNREFUSED: 'the server refuses the connection', ECONNRESET: 'the connection was cut off',
+  CERT_HAS_EXPIRED: 'its certificate has expired', ERR_TLS_CERT_ALTNAME_INVALID: 'its certificate is for another address', DEPTH_ZERO_SELF_SIGNED_CERT: 'its certificate is not trusted',
+};
+const why = (err) => (err?.name === 'TimeoutError' ? 'no answer in 10 seconds' : REASONS[err?.cause?.code] ?? 'no connection');
+
+export function createSites({ store, now, problems, note, fetchImpl = fetch }) {
+  const find = (id) => store.get('SELECT * FROM sites WHERE id = ?', String(id));
+
+  async function check(site) {
+    const start = performance.now();
+    let good = false, answer;
+    try {
+      const r = await fetchImpl(site.url, { headers: { 'User-Agent': 'VueDeck' }, signal: AbortSignal.timeout(LONGEST_MS) });
+      void r.body?.cancel().catch(() => undefined);
+      good = r.status < 400;
+      answer = String(r.status);
+    } catch (err) {
+      answer = why(err);
+    }
+    const ms = Math.round(performance.now() - start);
+    const current = find(site.id);
+    if (current?.url !== site.url) return; // changed or removed while we were asking
+    const fails = good ? 0 : current.fails + 1;
+    store.together(() => {
+      store.run('UPDATE sites SET at = ?, fails = ?, answer = ?, ms = ? WHERE id = ?', now(), fails, answer, good ? ms : null, site.id);
+      for (const { step, at } of slots(now())) {
+        store.run(`INSERT INTO checks (site, step, at, n, good, ms) VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT DO UPDATE SET n = n + 1, good = good + excluded.good,
+          ms = CASE WHEN good + excluded.good = 0 THEN 0 ELSE (ms * good + excluded.ms) / (good + excluded.good) END`, site.id, step, at, good ? 1 : 0, good ? ms : 0);
+      }
+    });
+    problems.keep(site.id, current.name, fails >= FAILS ? [{ id: `${site.id} down`, text: `${current.name} does not work: ${/^\d+$/.test(answer) ? `it answers with error ${answer}` : answer}.`, after: 0 }] : []);
+  }
+  let looking = false;
+  async function look() {
+    if (looking) return;
+    looking = true;
+    try {
+      const all = store.all('SELECT * FROM sites');
+      for (let i = 0; i < all.length; i += 10) await Promise.all(all.slice(i, i + 10).map(check));
+    } finally {
+      looking = false;
+    }
+  }
+
+  /** The share of good checks in 30 days, from the largest steps. */
+  const uptime = (id) => {
+    const r = store.get('SELECT sum(n) n, sum(good) good FROM checks WHERE site = ? AND step = ?', id, 6 * 3600);
+    return r.n ? r.good / r.n : null;
+  };
+  const card = (s) => ({ id: s.id, name: s.name, url: s.url, at: s.at, answer: s.answer, ms: s.ms, works: s.at === null ? null : s.fails < FAILS, uptime: uptime(s.id) });
+  const all = () => store.all('SELECT * FROM sites ORDER BY name COLLATE NOCASE').map(card);
+  function history({ id, range }) {
+    const r = rangeOf(range, now());
+    if (!r || !find(id)) return no(404, 'gone');
+    return ok({ ...r, rows: store.all('SELECT at, n, good, ms FROM checks WHERE site = ? AND step = ? AND at >= ? ORDER BY at', String(id), r.step, r.from) });
+  }
+  function save({ id, name: typed, url: u }, s) {
+    const url = cleanUrl(u), old = id ? find(id) : null;
+    if (!url) return no(400, 'url');
+    if (id && !old) return no(404, 'gone');
+    const name = (typeof typed === 'string' ? typed.replace(/\s+/g, ' ').trim().slice(0, 60) : '') || new URL(url).hostname;
+    if (!old && store.get('SELECT count(*) n FROM sites').n >= MOST) return no(409, 'most');
+    const key = old?.id ?? random(16);
+    if (!old) store.run('INSERT INTO sites (id, name, url, added_at) VALUES (?, ?, ?, ?)', key, name, url, now());
+    else {
+      store.run('UPDATE sites SET name = ?, url = ? WHERE id = ?', name, url, key);
+      if (old.url !== url) {
+        store.run('UPDATE sites SET at = NULL, fails = 0, answer = NULL, ms = NULL WHERE id = ?', key);
+        store.run('DELETE FROM checks WHERE site = ?', key);
+        problems.forget(key);
+      }
+    }
+    note(s.staff, old ? 'changed a website' : 'added a website', key);
+    if (old?.url !== url) void check(find(key)).catch((err) => console.error(`check failed ${err?.name}`));
+    return ok({ id: key });
+  }
+  function remove({ id }, s) {
+    if (!store.run('DELETE FROM sites WHERE id = ?', String(id))) return no(404, 'gone');
+    problems.forget(String(id));
+    note(s.staff, 'removed a website', String(id));
+    return ok();
+  }
+  return {
+    look, all,
+    tidy: () => tidyHistory(store, 'checks', now()),
+    routes: {
+      sites: { who: 'all', run: () => ok({ sites: all() }) },
+      site: { who: 'all', run: ({ id }) => { const s = find(id); return s ? ok(card(s)) : no(404, 'gone'); } },
+      'site/history': { who: 'all', run: history },
+      'sites/save': { who: 'owner', run: save },
+      'sites/remove': { who: 'owner', run: remove },
+    },
+  };
+}

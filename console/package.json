@@ -1,0 +1,19 @@
+{
+  "name": "vuedeck-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "VueDeck: watch your servers and put apps online, from one page.",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/server.js",
+    "test": "node --no-warnings --test test/*.mjs"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.1",
+    "nodemailer": "^10.6.8",
+    "yaml": "^2.9.1"
+  }
+}

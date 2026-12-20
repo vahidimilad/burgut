@@ -1,0 +1,1236 @@
+#!/usr/bin/env python3
+"""VueDeck helper: runs on a server, tells VueDeck how it is, and does only what this server allows.
+
+It calls VueDeck; nothing can call it, and it opens no port. It reports how the server is. Only when the owner of
+this server allowed it with "vuedeck-helper allow", it also reads and searches the logs of Docker services (logs),
+restarts a Docker service (restart), sends the errors it finds in the logs, with personal details hidden (errors), and
+puts apps online (publish). VueDeck cannot change this file or its settings. Needs only Python 3.9 or newer.
+"""
+import base64
+import collections
+import hashlib
+import http.client
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '0.3.0'
+CONFIG = os.environ.get('VUEDECK_CONFIG', '/etc/vuedeck/helper.json')
+DOCKER = os.environ.get('VUEDECK_DOCKER', '/var/run/docker.sock')
+STATE = os.environ.get('VUEDECK_STATE', '/var/lib/vuedeck')  # what is published here
+CAN = ('logs', 'restart', 'errors', 'publish')
+NEEDS = {'logs': 'logs', 'search': 'logs', 'restart': 'restart', 'deploy': 'publish', 'undeploy': 'publish'}  # what each task must be allowed
+NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
+REPORT_S, LOG_LINES, LOG_BYTES = 60, 300, 200_000
+SEARCH_LINES, SEARCH_S, MORE = 500, 30, 6
+
+
+# ---- Settings ----
+
+def load():
+    with open(CONFIG, encoding='utf8') as f:
+        return json.load(f)
+
+
+def save(config):
+    os.makedirs(os.path.dirname(CONFIG), mode=0o700, exist_ok=True)
+    new = CONFIG + '.new'
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf8') as f:
+        json.dump(config, f, indent=2)
+        f.write('\n')
+    os.replace(new, CONFIG)
+
+
+def clean_url(text):
+    u = urllib.parse.urlsplit(text)
+    if not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('localhost', '127.0.0.1'))) or not u.hostname or u.username:
+        raise SystemExit('The address must start with https://')
+    return f'{u.scheme}://{u.netloc}'
+
+
+# ---- Talking to VueDeck ----
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The key goes to the one address in the settings and nowhere else."""
+    def redirect_request(self, *args):
+        return None
+
+
+WEB = urllib.request.build_opener(NoRedirect)
+
+
+def post(url, path, body, key=None, timeout=30):
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'vuedeck-helper'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    req = urllib.request.Request(url + path, json.dumps(body).encode(), headers, method='POST')
+    with WEB.open(req, timeout=timeout) as r:
+        return json.loads(r.read(100_000))
+
+
+# ---- Docker ----
+
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, timeout, path=None):
+        super().__init__('localhost', timeout=timeout)
+        self.path = path or DOCKER
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+class Refused(RuntimeError):
+    """Docker said no."""
+    def __init__(self, status, data=b''):
+        try:
+            said = str(json.loads(data)['message'])[:300]
+        except (ValueError, KeyError, TypeError):
+            said = ''
+        super().__init__(f'Docker answered {status}' + (f': {said}' if said else ''))
+        self.status = status
+
+
+def docker(method, path, timeout=10, most=8_000_000, body=None):
+    c = UnixHTTP(timeout)
+    try:
+        c.request(method, path, None if body is None else json.dumps(body), {} if body is None else {'Content-Type': 'application/json'})
+        r = c.getresponse()
+        data = r.read(most)
+        if r.status >= 400:
+            raise Refused(r.status, data)
+        return data
+    finally:
+        c.close()
+
+
+def label(text):
+    """Asks Docker only for what carries this label."""
+    return 'filters=' + urllib.parse.quote(json.dumps({'label': [text]}))
+
+
+def epoch(text):
+    """Docker's times look like 2026-12-20T05:37:43.123456789Z."""
+    m = re.match(r'(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)', text or '')
+    if not m or m.group(1) == '0001':
+        return 0
+    import calendar
+    return calendar.timegm(tuple(int(x) for x in m.groups()) + (0, 0, 0)) * 1000
+
+
+def names():
+    """container → what it belongs to: its app, or itself. The copies of an app get new names with every release."""
+    all_names = {c['Names'][0].lstrip('/'): c.get('Labels') for c in json.loads(docker('GET', '/containers/json?all=1')) if c.get('Names')}
+    return {name: app_of(name, labels) or name for name, labels in all_names.items()}
+
+
+def app_of(name, labels):
+    """The app a container belongs to. An image can bring labels of its own, so the name, which only we choose, must fit."""
+    app, release = ((labels or {}).get(k) or '' for k in (APP, RELEASE))
+    return app if SLUG.fullmatch(app) and re.fullmatch(r'[0-9]{1,10}', release) and re.fullmatch(f'vd-{app}-{release}-[0-9]+', name) else None
+
+
+last_cpu, last_net, events_at = {}, {}, int(time.time())
+
+
+def killed():
+    """How often each container ran out of its memory since the last time. Docker starts it again at once, so its state does not tell."""
+    global events_at
+    until, found = int(time.time()), collections.Counter()
+    if until > events_at:
+        ask = urllib.parse.quote(json.dumps({'type': ['container'], 'event': ['oom']}))
+        for row in docker('GET', f'/events?since={events_at}&until={until}&filters={ask}').splitlines():
+            found[json.loads(row).get('Actor', {}).get('ID')] += 1
+        events_at = until
+    return found
+
+
+def services():
+    out, oom = [], killed()
+    for c in json.loads(docker('GET', '/containers/json?all=1'))[:200]:
+        cid, name = c['Id'], c['Names'][0].lstrip('/') if c.get('Names') else ''
+        try:
+            info = json.loads(docker('GET', f'/containers/{cid}/json'))
+        except RuntimeError:
+            continue  # removed meanwhile
+        state = info['State']
+        s = {
+            'name': name, 'image': info['Config']['Image'], 'state': state['Status'], 'health': (state.get('Health') or {}).get('Status', ''),
+            'since': epoch(state['StartedAt'] if state['Status'] == 'running' else state.get('FinishedAt')), 'exit': state.get('ExitCode', 0),
+            'keep': info['HostConfig'].get('RestartPolicy', {}).get('Name') in ('always', 'unless-stopped', 'on-failure'),
+            'limit': info['HostConfig'].get('Memory') or 0, 'busy': 0, 'memory': 0, 'came': 0, 'went': 0, 'restarts': info.get('RestartCount', 0), 'oom': oom[cid],
+        }
+        labels = info['Config'].get('Labels') or {}
+        if app_of(name, labels):
+            s['app'], s['release'], s['image'] = labels[APP], int(labels[RELEASE]), labels.get(FROM) or s['image']
+        if state['Status'] == 'running':
+            try:
+                x = json.loads(docker('GET', f'/containers/{cid}/stats?stream=false&one-shot=true'))
+                mine, machine = x['cpu_stats']['cpu_usage']['total_usage'], x['cpu_stats'].get('system_cpu_usage') or 0
+                before = last_cpu.get(cid)
+                if before and machine > before[1]:
+                    s['busy'] = max(0, (mine - before[0]) / (machine - before[1]))
+                last_cpu[cid] = (mine, machine)
+                m = x.get('memory_stats') or {}
+                s['memory'] = max(0, m.get('usage', 0) - (m.get('stats') or {}).get('inactive_file', 0))
+                cards, at = list((x.get('networks') or {}).values()), time.monotonic()
+                net, was = [sum(n[k] for n in cards) for k in ('rx_bytes', 'tx_bytes')], last_net.get(cid)
+                if was and at > was[1]:
+                    s['came'], s['went'] = (max(0, (a - b) / (at - was[1])) for a, b in zip(net, was[0]))
+                last_net[cid] = (net, at)
+            except (RuntimeError, KeyError):
+                pass
+        out.append(s)
+    for cid in set(last_cpu) - {c['Id'] for c in json.loads(docker('GET', '/containers/json?all=1'))}:
+        last_cpu.pop(cid, None)
+        last_net.pop(cid, None)
+    return out
+
+
+def stamp(seconds):
+    """The way Docker writes times, so that they can be compared as text."""
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(seconds)) + f'.{int(seconds % 1 * 1e9):09d}Z'
+
+
+def pieces(r):
+    """Docker's answer as (output, bytes). Without a terminal each piece comes after 8 bytes that say how long it is."""
+    head = r.read(8)
+    if not (len(head) == 8 and head[0] <= 2 and head[1:4] == b'\0\0\0'):
+        while head:
+            yield 0, head
+            head = r.read(65536)
+        return
+    while len(head) == 8:
+        left = int.from_bytes(head[4:], 'big')
+        while left > 0:
+            part = r.read(min(left, 65536))
+            if not part:
+                return
+            left -= len(part)
+            yield head[0], part
+        head = r.read(8)
+
+
+def lines(name, since=None, until=None, tail='all', ends=None):
+    """(time, text) of each line of a log, oldest first. It reads bit by bit, so a long log needs no memory."""
+    ask = f'/containers/{name}/logs?stdout=1&stderr=1&timestamps=1&tail={tail}'
+    ask += f'&since={since:.9f}' if since else ''
+    ask += f'&until={until:.9f}' if until else ''
+    c = UnixHTTP(10)
+    try:
+        c.request('GET', ask)
+        r = c.getresponse()
+        if r.status >= 400:
+            raise RuntimeError(f'Docker answered {r.status}')
+        rest = {}
+        for kind, part in pieces(r):
+            if ends and time.monotonic() > ends:
+                raise TimeoutError
+            *whole, last = (rest.get(kind, b'') + part).split(b'\n')
+            rest[kind] = last[:100_000]
+            for row in whole:
+                at, _, text = row.decode('utf8', 'replace').partition(' ')
+                yield at, text.rstrip('\r')
+        for row in rest.values():
+            if row:
+                at, _, text = row.decode('utf8', 'replace').partition(' ')
+                yield at, text
+    finally:
+        c.close()
+
+
+def logs(name):
+    return '\n'.join(f'{at} {text}' for at, text in lines(name, tail=LOG_LINES))[-LOG_BYTES:]
+
+
+def search(word, service, since, until):
+    """The newest lines with a word in them, from one service or all. Nothing is kept."""
+    word, ends, early, found = word.lower(), time.monotonic() + SEARCH_S, False, []
+    for name in sorted(n for n, of in names().items() if service in (None, n, of)):
+        mine = collections.deque(maxlen=SEARCH_LINES + 1)
+        try:
+            for at, text in lines(name, since, until, ends=ends):
+                if word in text.lower():
+                    mine.append((at, name, text[:2000]))
+        except TimeoutError:
+            early = True
+        except RuntimeError:
+            pass  # this service keeps no log, or was removed meanwhile
+        found.extend(mine)
+    found.sort()
+    out, size = [], 0
+    for at, name, text in reversed(found[-SEARCH_LINES:]):
+        size += len(text.encode()) + 60
+        if size > LOG_BYTES:
+            break
+        out.append(f'{at} {name}: {text}')
+    return json.dumps({'text': '\n'.join(reversed(out)), 'early': early, 'more': len(out) < len(found)})
+
+
+# ---- Errors in the logs ----
+
+BAD_LEVELS = ('error', 'err', 'fatal', 'critical', 'crit', 'panic', 'emerg', 'emergency', 'alert', 'severe')
+FINE = re.compile(r'^.{0,60}?(\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING)\b|\[(trace|debug|info|notice|warn|warning)\])')
+LEVEL = re.compile(r'\b(?:level|lvl|severity)=["\']?(\w+)')
+NOT_ONE = re.compile(r'(?i)\b(0|no|without)\s+(errors?|failures?|failed|exceptions?)\b|\berrors?\s*[:=]\s*(0|null|none|false|\[\])(?=\W|$)')
+BAD = re.compile(r'\b(ERROR|FATAL|CRITICAL|PANIC|SEVERE)\b|(?i:\b(error|fatal|panic|exception|crit|emerg)\b\s*[:\]])|\b\w+(Error|Exception)\b|^(?i:\W*(error|fatal|panic|unhandled|uncaught)\b)|(?i:\bfailed\b)|" 5\d\d ')
+
+
+def wrong(text):
+    """What an error line says, or None when the line is not about an error."""
+    if text[:1] == '{':
+        try:
+            d = json.loads(text)
+        except (ValueError, RecursionError):
+            d = None
+        level = next((d[k] for k in ('level', 'severity', 'lvl') if k in d), None) if isinstance(d, dict) else None
+        if level is not None:
+            if not (level >= 50 if isinstance(level, (int, float)) else str(level).lower() in BAD_LEVELS):
+                return None
+            said = []
+            for k in ('msg', 'message', 'error', 'err'):
+                v = d.get(k)
+                v = ': '.join(str(v[x]) for x in ('type', 'name', 'message') if v.get(x)) if isinstance(v, dict) else str(v or '')
+                if v and v not in said:
+                    said.append(v)
+            return ': '.join(said) or 'An error without words'
+    text = text[:4000]
+    level = LEVEL.search(text)
+    if level:
+        return text if level.group(1).lower() in BAD_LEVELS else None
+    return text if BAD.search(text) and not FINE.search(text) and not NOT_ONE.search(text) else None
+
+
+SECRET = r'[\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|session|signature)'
+HIDE = [(re.compile(a), b) for a, b in (
+    (r'://[^/\s@]+@', '://[hidden]@'),
+    (r'(?i)\b((?:set-)?cookie|(?:proxy-)?authorization)(["\']?\s*[:=]).*', r'\1\2 [hidden]'),
+    (r'(?i)\b(bearer|basic)\s+[\w.~+/=-]{6,}', r'\1 [hidden]'),
+    (r'(?i)\b(' + SECRET + r'["\']?\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,;&}]+)', r'\1[hidden]'),
+    (r'\?[^\s"\'<>)]*=[^\s"\'<>)]*', '?[hidden]'),
+    (r'[^\s@"\'<>=:,;()\[\]{}]+@[\w.-]*\w\.[A-Za-z]{2,}', '[email]'),
+    (r'(?<![\w:])(?:[0-9a-fA-F]{0,4}:){3,7}[0-9a-fA-F]{0,4}(?![\w:])', '[ip]'),
+    (r'\b\d{1,3}(?:\.\d{1,3}){3}\b', '[ip]'),
+    (r'/(home|Users)/[^/\s:"\']+', r'/\1/[name]'),
+    (r'\b[A-Za-z]\d[A-Za-z][ -]?\d[A-Za-z]\d\b', '[postal code]'),
+    (r'-?\d{1,3}\.\d{3,}', '[number]'),
+    (r'(?<!\w)\+?\(?\d(?:[ ().-]{0,2}\d){6,}(?!\w)', '[number]'),
+    (r'\d{6,}', '[number]'),
+)]
+
+
+def hide(text):
+    """Takes out what can tell who somebody is or open a door. Names and free text cannot be recognised."""
+    text = re.sub(r'[A-Za-z0-9_+=-]{20,}', lambda m: '[key]' if re.search(r'\d', m[0]) and re.search(r'[A-Za-z]', m[0]) else m[0], text[:1000])
+    for what, instead in HIDE:
+        text = what.sub(instead, text)
+    return text
+
+
+def shape(text):
+    """The same for the same kind of error: without its numbers and quoted words."""
+    text = re.sub(r'"[^"]*"|\'[^\']*\'|`[^`]*`', '"…"', text)
+    return re.sub(r'\[(?:number|key|ip|email|hidden|postal code)\]|0x[0-9a-f]+|\b(?=[a-f]*\d)[0-9a-f]{8,}\b|\d+', '#', text)[:300]
+
+
+class Errors:
+    """Reads what the logs gained since the last time and groups the errors. They wait here until VueDeck has them."""
+    def __init__(self):
+        self.since, self.found = time.time(), {}
+
+    def stop(self):
+        self.__init__()
+
+    def scan(self):
+        until, ends = time.time() - 1, time.monotonic() + 20
+        a, b = stamp(self.since), stamp(until)
+        for name, of in sorted(names().items()):
+            if not NAME.fullmatch(name) or not NAME.fullmatch(of):
+                continue
+            try:
+                self.read(of, ((at, text) for at, text in lines(name, self.since, until, 20_000, ends) if a <= at < b))
+            except (RuntimeError, OSError):
+                pass  # no log, removed meanwhile, or far too much in it
+        self.since = until
+
+    def read(self, service, rows):
+        last, trace, seen = None, None, 0
+        for at, text in rows:
+            if trace is not None:  # Python says where first, and what last
+                if text[:1].isspace() or not text:
+                    trace.append(text)
+                    del trace[:-MORE]
+                    continue
+                last, trace, where = None, None, trace[-MORE:]
+                text = text if wrong(text) else 'Error: ' + text
+            elif text.startswith('Traceback (most recent call last)'):
+                trace = []
+                continue
+            elif last is not None and (text[:1].isspace() or text.startswith('Caused by')):
+                if len(last) < MORE and text.strip():
+                    last.append(hide(text)[:200])
+                continue
+            else:
+                where = []
+            said, last = wrong(text), None
+            if not said or not said.strip():
+                continue
+            seen += 1
+            if seen > 2000:
+                return
+            said = hide(said).strip()[:300]
+            ms, key = epoch(at), (service, shape(said))
+            e = self.found.get(key)
+            if e:
+                e['n'] += 1
+                e['last'] = ms
+            elif len(self.found) < 100:
+                last = [hide(x)[:200] for x in where if x.strip()]
+                self.found[key] = {'service': service, 'shape': key[1], 'text': said, 'more': last, 'n': 1, 'first': ms, 'last': ms}
+
+
+# ---- The machine ----
+
+def read(path):
+    with open(path, encoding='utf8') as f:
+        return f.read()
+
+
+def cpu():
+    n = [int(x) for x in read('/proc/stat').split('\n', 1)[0].split()[1:9]]
+    return sum(n), n[3] + n[4]  # all, idle
+
+
+def network():
+    came = went = 0
+    for row in read('/proc/net/dev').splitlines()[2:]:
+        name, _, rest = row.partition(':')
+        if not re.match(r'(lo|docker|veth|br-|vdn|virbr)', name.strip()):
+            f = rest.split()
+            came, went = came + int(f[0]), went + int(f[8])
+    return came, went
+
+
+class Machine:
+    def __init__(self):
+        self.cpu, self.net, self.at = cpu(), network(), time.monotonic()
+
+    def look(self):
+        now_cpu, now_net, at = cpu(), network(), time.monotonic()
+        took, total = max(at - self.at, 0.001), now_cpu[0] - self.cpu[0]
+        busy = 1 - (now_cpu[1] - self.cpu[1]) / total if total > 0 else 0
+        came, went = (max(0, (a - b) / took) for a, b in zip(now_net, self.net))
+        self.cpu, self.net, self.at = now_cpu, now_net, at
+        mem = {k: int(v.split()[0]) * 1024 for k, v in (r.split(':', 1) for r in read('/proc/meminfo').splitlines())}
+        disk = os.statvfs('/')
+        try:
+            system = re.search(r'^PRETTY_NAME="?([^"\n]*)', read('/etc/os-release'), re.M).group(1)
+        except (OSError, AttributeError):
+            system = 'Linux'
+        return {
+            'os': system, 'kernel': os.uname().release, 'cores': os.cpu_count() or 1, 'upSince': int((time.time() - float(read('/proc/uptime').split()[0])) * 1000),
+            'busy': min(1, max(0, busy)), 'came': came, 'went': went,
+            'memory': {'used': mem['MemTotal'] - mem['MemAvailable'], 'total': mem['MemTotal']},
+            'disk': {'used': (disk.f_blocks - disk.f_bfree) * disk.f_frsize, 'total': (disk.f_blocks - disk.f_bfree + disk.f_bavail) * disk.f_frsize},
+        }
+
+
+def address(family, far):
+    """The address this server uses on the internet. Nothing is sent: choosing the way out is enough."""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect((far, 53))
+            return s.getsockname()[0]
+    except OSError:
+        return ''
+
+
+def report(machine, config, errors, publisher):
+    r = {'helper': VERSION, 'allow': [a for a in CAN if a in config.get('allow', [])], **machine.look(), 'docker': 'no', 'services': [],
+         'ip': address(socket.AF_INET, '192.0.2.1'), 'ip6': address(socket.AF_INET6, '2001:db8::1')}
+    if os.path.exists(DOCKER):
+        try:
+            r['services'], r['apps'], r['docker'] = services(), publisher.look(), 'yes'
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            r['docker'] = 'failed'
+    if 'errors' not in r['allow']:
+        errors.stop()
+    elif r['docker'] == 'yes':
+        try:
+            errors.scan()
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            pass  # what was not read now is read next time
+        r['errors'] = list(errors.found.values())
+    return r
+
+
+# ---- Publishing ----
+
+APP, RELEASE, FROM, DOOR = 'vuedeck.app', 'vuedeck.release', 'vuedeck.image', 'vuedeck.door'
+SLUG = re.compile(r'[a-z](?:[a-z0-9-]{0,28}[a-z0-9])?')
+# How apps of one group reach each other. The web server is in all these networks, so no app may take a name it looks for:
+# not VueDeck's own, not a copy of another app, and nothing with a dot, such as an address on the internet.
+ALIAS = re.compile(r'(?!(?i:vd-|vuedeck))[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}')
+SETTING = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,127}')
+DOMAIN = re.compile(r'(?=.{4,200}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])')
+WORD = r'[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*'
+IMAGE = re.compile(r'((?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,200}[a-zA-Z0-9])?(?::\d{1,5})?/)?' + WORD + '(?:/' + WORD + r')*)(?::(\w[\w.-]{0,127}))?')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+FOLDER = re.compile(r'(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+){1,12}')
+CHECK = re.compile(r'/[A-Za-z0-9._~/%?=&-]{0,200}')
+# What most images need to start as root and go on as somebody else. Nothing that reaches outside the container.
+CAPS = ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL', 'NET_BIND_SERVICE', 'SETGID', 'SETUID']
+DOOR_IMAGE, OWN_DOOR, DECK_DOOR, SOCKET = 'caddy:2.11-alpine', 'vuedeck-door', 'vuedeck-caddy-1', 'unix//run/door/admin.sock'
+DOOR_FILE = '{\n\tadmin ' + SOCKET + '\n\tmetrics {\n\t\tper_host\n\t}\n}\nimport /etc/caddy/sites/*.caddy\n'
+READY_S, PULL_S = 120, 900
+TIMES = ('0.005', '0.01', '0.025', '0.05', '0.1', '0.25', '0.5', '1', '2.5', '5', '10', '+Inf')
+PORTS = ('80/tcp', '443/tcp', '443/udp')
+# The web server counts each status apart, so an app that invents hundreds of them would fill its memory. Rare ones become the plain one of their kind.
+USUAL = {200, 201, 202, 203, 204, 205, 206, 207, 300, 301, 302, 303, 304, 307, 308, 400, 401, 402, 403, 404, 405, 406, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417,
+         422, 423, 424, 425, 426, 428, 429, 431, 451, 500, 501, 502, 503, 504, 505, 507, 508}
+ODD = ''.join(f"\t\t@odd{k} status {' '.join(str(n) for n in range(k * 100, k * 100 + 100) if n not in USUAL)}{' 6xx 7xx 8xx 9xx' if k == 5 else ''}\n\t\treplace_status @odd{k} {to}\n"
+              for k, to in ((2, 200), (3, 502), (4, 400), (5, 500)))
+
+
+class Failed(Exception):
+    """A step did not work, in words for the owner."""
+
+
+def wanted(d):
+    """What VueDeck wants published: only what we know, and everything checked. There is no way to ask for folders of
+    this server, its network, or more rights."""
+    def need(ok, what):
+        if not ok:
+            raise ValueError(f'This cannot be published: {what}.')
+
+    def words(v, pattern):
+        return isinstance(v, str) and pattern.fullmatch(v) is not None
+
+    def whole(v, low, high):
+        return isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+
+    def text(v, most):
+        return isinstance(v, str) and len(v) <= most and '\0' not in v
+    need(isinstance(d, dict), 'nothing was said')
+    g = d.get
+    need(words(g('app'), SLUG) and words(g('group'), SLUG) and words(g('alias'), ALIAS), 'the name')
+    need(whole(g('release'), 1, 10 ** 9), 'the release')
+    need(words(g('image'), IMAGE) and len(g('image')) <= 300, 'the image')
+    need(g('digest') is None or words(g('digest'), DIGEST), 'the version of the image')
+    need(whole(g('copies'), 0, 10), 'the number of copies')
+    need(whole(g('port'), 0, 65535), 'the port')
+    need(whole(g('memory'), 16, 1_000_000), 'the memory limit')
+    need(isinstance(g('cpu'), (int, float)) and 0.05 <= g('cpu') <= 256, 'the processor limit')
+    need(g('check') is None or words(g('check'), CHECK), 'the page to check')
+    for k, most in (('domains', 20), ('env', 200), ('volumes', 10), ('command', 100)):
+        need(isinstance(g(k), list) and len(g(k)) <= most, k)
+    need(all(words(x, DOMAIN) for x in g('domains')), 'an address')
+    need(all(text(x, 4000) for x in g('command')), 'the command')
+    need(all(isinstance(e, list) and len(e) == 3 and words(e[0], SETTING) and text(e[1], 20_000) for e in g('env')), 'a setting')
+    need(all(isinstance(v, list) and len(v) == 2 and words(v[0], SLUG) and words(v[1], FOLDER) for v in g('volumes')), 'a folder')
+    need(not g('volumes') or g('copies') <= 1, 'several copies cannot share a folder')
+    login = g('login')
+    need(login is None or (isinstance(login, list) and len(login) == 2 and all(text(x, 5000) for x in login)), 'the registry login')
+    return {k: g(k) for k in ('app', 'group', 'alias', 'release', 'image', 'digest', 'copies', 'port', 'memory', 'cpu', 'check', 'domains', 'env', 'volumes', 'command', 'login')}
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(path + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf8') as f:
+        f.write(text)
+    os.replace(path + '.new', path)
+
+
+def drop(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def app_file(app):
+    return f'{STATE}/apps/{app}.json'
+
+
+def site_file(app):
+    return f'{STATE}/sites/{app}.caddy'
+
+
+def published():
+    """app → {release, group, domains, copies, digest, images, next}. `next` is there while a release is on its way."""
+    out = {}
+    try:
+        files = sorted(os.listdir(f'{STATE}/apps'))
+    except FileNotFoundError:
+        return out
+    for name in files:
+        if name.endswith('.json'):
+            out[name[:-5]] = json.loads(read(f'{STATE}/apps/{name}'))
+    return out
+
+
+def containers(text):
+    return json.loads(docker('GET', f'/containers/json?all=1&{label(text)}'))
+
+
+def of_app(app):
+    return [c for c in containers(f'{APP}={app}') if app_of(c['Names'][0].lstrip('/'), c['Labels']) == app]
+
+
+def stop(cid):
+    try:
+        docker('POST', f'/containers/{cid}/stop?t=10', timeout=40)
+    except Refused as err:
+        if err.status != 404:
+            raise
+
+
+def remove(cid):
+    try:
+        docker('DELETE', f'/containers/{cid}?force=1&v=1', timeout=40)
+    except Refused as err:
+        if err.status not in (404, 409):
+            raise
+
+
+def image_of(ref):
+    try:
+        return json.loads(docker('GET', f'/images/{ref}/json'))
+    except Refused as err:
+        if err.status == 404:
+            return None
+        raise
+
+
+def pull(d):
+    """Gets the image and returns what Docker knows about it. An earlier release is named by its digest, so it is exactly that one."""
+    repo, tag = IMAGE.fullmatch(d['image']).groups()
+    if d['digest']:
+        have = image_of(f"{repo}@{d['digest']}") or image_of(d['digest'])
+        if have:
+            return have
+    there = {x['Id'] for x in json.loads(docker('GET', '/images/json?all=1'))}
+    disk = os.statvfs('/')
+    if disk.f_bavail * disk.f_frsize < 500_000_000:
+        raise Failed('The disk of the server is nearly full.')
+    headers = {}
+    if d['login']:
+        host = repo.split('/')[0] if '/' in repo else ''
+        host = host if re.search(r'[.:]|^localhost$', host) else 'https://index.docker.io/v1/'
+        headers['X-Registry-Auth'] = base64.urlsafe_b64encode(json.dumps({'username': d['login'][0], 'password': d['login'][1], 'serveraddress': host}).encode()).decode()
+    version = d['digest'] or tag or 'latest'
+    said, c, ends = '', UnixHTTP(120), time.monotonic() + PULL_S
+    try:
+        c.request('POST', '/images/create?' + urllib.parse.urlencode({'fromImage': repo, 'tag': version}), headers=headers)
+        r = c.getresponse()
+        if r.status >= 400:
+            said = str(Refused(r.status, r.read(100_000)))
+        else:
+            for row in r:  # Docker tells its progress, and also a failure, line by line
+                if row.strip():
+                    said = json.loads(row).get('error') or said
+                if time.monotonic() > ends:
+                    raise Failed('Getting the image took longer than 15 minutes.')
+    finally:
+        c.close()
+    have = image_of(f"{repo}{'@' if d['digest'] else ':'}{version}")
+    if said:
+        # An image built or loaded on the server itself is in no registry. Any other failure must not quietly start an old copy.
+        if have and not d['login'] and re.search(r'not found|does not exist|access denied', said) and 'unauthorized' not in said:
+            return have
+        raise Failed(f'The image could not be fetched. {said[:300]}')
+    if not have:
+        raise Failed('The image could not be fetched.')
+    return {**have, 'ours': have['Id'] not in there}
+
+
+def drop_image(cid, repo, tag):
+    """Takes away an image we fetched, and only the names we gave it. Whatever somebody else named too stays."""
+    have = image_of(cid)
+    if have and tag and any(same_name(x, f'{repo}:{tag}') for x in have.get('RepoTags') or []):
+        docker('DELETE', f'/images/{repo}:{tag}', timeout=60)
+        have = image_of(cid)
+    if have and not have.get('RepoTags'):
+        for ref in have.get('RepoDigests') or []:
+            if same_name(ref.split('@')[0], repo):
+                docker('DELETE', f'/images/{ref}', timeout=60)
+
+
+def same_name(a, b):
+    """nginx and docker.io/library/nginx are the same."""
+    return re.sub(r'^(docker\.io/)?(library/)?', '', a) == re.sub(r'^(docker\.io/)?(library/)?', '', b)
+
+
+def digest_of(image, repo):
+    """The name of exactly this image: in its registry, or on this server when it is in none."""
+    for x in image.get('RepoDigests') or []:
+        name, _, digest = x.partition('@')
+        if same_name(name, repo) and DIGEST.fullmatch(digest):
+            return digest
+    return image['Id']
+
+
+def port_of(d, image):
+    if d['port'] or not (d['domains'] or d['check']):
+        return d['port']
+    has = sorted(int(p.split('/')[0]) for p in (image['Config'].get('ExposedPorts') or {}) if p.endswith('/tcp'))
+    if len(has) != 1:
+        raise Failed(f"Say which port the app listens on: the image {'has ' + ', '.join(map(str, has)) if has else 'does not tell'}.")
+    return has[0]
+
+
+def network_of(group):
+    return f'vd-net-{group}'
+
+
+def make_network(group):
+    name = network_of(group)
+    try:
+        net = json.loads(docker('GET', f'/networks/{name}'))
+    except Refused as err:
+        if err.status != 404:
+            raise
+        docker('POST', '/networks/create', body={
+            'Name': name, 'Driver': 'bridge', 'Labels': {'vuedeck.group': group},
+            # The rules of guard.sh are for every network card whose name starts with vdn. Linux allows 15 letters.
+            'Options': {'com.docker.network.bridge.name': 'vdn' + hashlib.sha256(group.encode()).hexdigest()[:12]}})
+        return
+    if 'vuedeck.group' not in (net.get('Labels') or {}):
+        raise Failed(f'There is already another network named {name}.')
+
+
+def labels_for(d, image):
+    """Ours, and an empty value for every label of the image that means something to VueDeck or to Docker Compose."""
+    has = (image.get('Config') or {}).get('Labels') or {}
+    if len(json.dumps(has)) > 64_000:
+        raise Failed('The labels of this image are too long.')
+    return {**{k: '' for k in has if k.lower().startswith(('vuedeck.', 'com.docker.'))}, APP: d['app'], RELEASE: str(d['release']), FROM: d['image']}
+
+
+def create(d, image, i):
+    net, name, memory = network_of(d['group']), f"vd-{d['app']}-{d['release']}-{i}", d['memory'] * 1024 * 1024
+    body = {
+        'Image': image['Id'], 'Env': [f'{k}={v}' for k, v, _ in d['env']], 'Labels': labels_for(d, image),
+        'HostConfig': {
+            'NetworkMode': net, 'RestartPolicy': {'Name': 'no'},  # only once it works: a failure must show
+            'Memory': memory, 'MemorySwap': memory, 'NanoCpus': int(d['cpu'] * 1e9), 'PidsLimit': 512, 'Init': True,
+            'CapDrop': ['ALL'], 'CapAdd': CAPS, 'SecurityOpt': ['no-new-privileges:true'], 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
+            'Mounts': [{'Type': 'volume', 'Source': f"vd_{d['app']}_{v}", 'Target': path, 'VolumeOptions': {'Labels': {APP: d['app']}}} for v, path in d['volumes']],
+        },
+        'NetworkingConfig': {'EndpointsConfig': {net: {'Aliases': [d['alias']]}}},
+    }
+    if d['command']:
+        body['Cmd'] = d['command']
+    return json.loads(docker('POST', f'/containers/create?name={name}', timeout=60, body=body))['Id']
+
+
+def answers(ip, port, path):
+    """None when it answers, else why not."""
+    try:
+        if not path:
+            socket.create_connection((ip, port), timeout=3).close()
+            return None
+        c = http.client.HTTPConnection(ip, port, timeout=5)
+        c.connect()
+        line = c.sock  # an answer that never ends must not hold up every other release
+        ends = threading.Timer(8, lambda: quietly(line.shutdown, socket.SHUT_RDWR))
+        ends.daemon = True
+        ends.start()
+        try:
+            c.request('GET', path, headers={'User-Agent': 'VueDeck'})
+            status = c.getresponse().status
+        finally:
+            ends.cancel()
+            c.close()
+        return None if status < 400 else f'{path} answers with error {status}'
+    except (OSError, http.client.HTTPException):
+        return f'nothing answers on port {port}. The app must listen on 0.0.0.0, not only on 127.0.0.1'
+
+
+def ready(cid, d, port):
+    """Waits until a new copy works."""
+    began = time.monotonic()
+    while True:
+        info = json.loads(docker('GET', f'/containers/{cid}/json'))
+        state = info['State']
+        if not state['Running']:
+            raise Failed(f"It needs more than {d['memory']} MB of memory, so it was stopped." if state.get('OOMKilled') else f"It stopped right after it started, with code {state.get('ExitCode')}.")
+        health, why, took = (state.get('Health') or {}).get('Status'), None, time.monotonic() - began
+        if health == 'unhealthy':
+            raise Failed('Its own health check says it does not work.')
+        if health == 'starting':
+            why = 'its own health check is not ready'
+        elif port:
+            why = answers(info['NetworkSettings']['Networks'][network_of(d['group'])]['IPAddress'], port, d['check'])
+        elif not health and took < 5:
+            why = 'it has only just started'
+        if not why:
+            return
+        if took > READY_S:
+            raise Failed(f'It was not ready after {READY_S} seconds: {why}.')
+        time.sleep(0.5)
+
+
+def last_lines(cid, d):
+    """What a copy that failed wrote last, without personal details and without its own secrets."""
+    try:
+        said = '\n'.join(text for _, text in lines(cid, tail=15))
+    except (RuntimeError, OSError):
+        return ''
+    for secret in sorted({x for _, v, hidden in d['env'] if hidden for x in spellings(v) if len(x) >= 4}, key=len, reverse=True):
+        said = said.replace(secret, '[hidden]')
+    return '\n'.join(hide(x)[:300] for x in said.split('\n'))[-2500:]
+
+
+def spellings(secret):
+    """How a secret can look in a log: as it is, inside JSON or an address, or only some lines of a long key."""
+    rows = [x.strip() for x in secret.splitlines()] if '\n' in secret else []
+    plain = [secret, secret.strip(), secret.replace('\r\n', '\n')] + [x for x in rows if len(x) >= 8]
+    return {y for x in plain for y in (x, json.dumps(x)[1:-1], json.dumps(x, ensure_ascii=False)[1:-1], urllib.parse.quote(x, safe=''), urllib.parse.quote(x), urllib.parse.quote_plus(x), repr(x)[1:-1])}
+
+
+# The door is the one web server in front of all apps. On VueDeck's own server it is the one VueDeck uses.
+
+door_lock = threading.Lock()  # a release and the report may both look for it
+
+
+def find_door(make):
+    with door_lock:
+        return look_for_door(make)
+
+
+def look_for_door(make):
+    doors = [c for c in containers(f'{DOOR}=1') if {f'/{OWN_DOOR}', f'/{DECK_DOOR}'} & set(c['Names'])]  # an image can have the label too
+    up = next((c for c in doors if c['State'] == 'running'), None)
+    if up or not make:
+        return up and up['Id']
+    own = next((c for c in doors if f'/{OWN_DOOR}' in c['Names']), None)
+    if doors and not own:
+        raise Failed('The web server of VueDeck does not run.')
+    for folder in ('sites', 'door'):
+        os.makedirs(f'{STATE}/{folder}', mode=0o700, exist_ok=True)
+    if not own:
+        write(f'{STATE}/Caddyfile', DOOR_FILE)
+        image_of(DOOR_IMAGE) or pull({'image': DOOR_IMAGE, 'digest': None, 'login': None})
+        own = json.loads(docker('POST', f'/containers/create?name={OWN_DOOR}', timeout=60, body={
+            'Image': DOOR_IMAGE, 'Labels': {DOOR: '1'}, 'ExposedPorts': {p: {} for p in PORTS},
+            'HostConfig': {
+                'RestartPolicy': {'Name': 'unless-stopped'}, 'ReadonlyRootfs': True, 'CapDrop': ['ALL'], 'CapAdd': ['NET_BIND_SERVICE'], 'SecurityOpt': ['no-new-privileges:true'],
+                'PidsLimit': 200, 'Memory': 128 * 1024 * 1024, 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
+                'PortBindings': {p: [{'HostPort': p.split('/')[0]}] for p in PORTS},
+                'Binds': [f'{STATE}/Caddyfile:/etc/caddy/Caddyfile:ro', f'{STATE}/sites:/etc/caddy/sites:ro', f'{STATE}/door:/run/door', 'vuedeck-door-data:/data', 'vuedeck-door-config:/config'],
+            }}))
+    try:
+        docker('POST', f"/containers/{own['Id']}/start", timeout=40)
+    except Refused as err:
+        if re.search('port is already|address already in use', str(err)):
+            raise Failed('Another program on this server already uses port 80 or 443. Stop it first: apps need these ports.') from None
+        raise
+    return own['Id']
+
+
+def join_door(door, groups):
+    on = json.loads(docker('GET', f'/containers/{door}/json'))['NetworkSettings']['Networks']
+    for net in {network_of(g) for g in groups} - set(on):
+        try:
+            docker('POST', f'/networks/{net}/connect', body={'Container': door})
+        except Refused as err:
+            if err.status != 403:  # it is already there
+                raise
+
+
+def reload_door(door):
+    """Takes on the site files. When one of them is wrong, the door keeps what it had."""
+    for left in range(20, -1, -1):
+        made = json.loads(docker('POST', f'/containers/{door}/exec', body={'AttachStdout': True, 'AttachStderr': True, 'Cmd': ['caddy', 'reload', '--config', '/etc/caddy/Caddyfile', '--address', SOCKET]}))['Id']
+        said = docker('POST', f'/exec/{made}/start', timeout=40, body={'Detach': False, 'Tty': False})
+        if json.loads(docker('GET', f'/exec/{made}/json')).get('ExitCode') == 0:
+            return
+        if not left or not re.search(rb'connection refused|no such file', said):  # a door that only just started
+            print(said.decode('utf8', 'replace')[-600:], flush=True)
+            raise Failed('The web server did not take the new address.')
+        time.sleep(0.5)
+
+
+def site(d, port):
+    """Only checked names and numbers go in here."""
+    copies = [f"vd-{d['app']}-{d['release']}-{i + 1}:{port}" for i in range(d['copies'])]
+    skip = '\t\tfail_duration 10s\n' if len(copies) > 1 else ''  # one copy that stumbled is still the only one
+    return f"{', '.join(d['domains'])} {{\n\tencode zstd gzip\n\treverse_proxy {' '.join(copies)} {{\n\t\tlb_policy least_conn\n\t\tlb_try_duration 5s\n{skip}{ODD}\t}}\n}}\n"
+
+
+class Visits:
+    """How many requests each app got, how they ended and how long they took. The door counts them; nobody writes down who came."""
+    ROW = re.compile(r'^caddy_http_request_duration_seconds_bucket\{([^}]*)\} (\S+)$', re.M)
+
+    def __init__(self):
+        self.last, self.found = None, {}
+
+    def read(self, apps):
+        c = UnixHTTP(5, f'{STATE}/door/admin.sock')
+        try:
+            c.request('GET', '/metrics')
+            text = c.getresponse().read(8_000_000).decode('utf8', 'replace')
+        except OSError:
+            return  # no door yet
+        finally:
+            c.close()
+        self.count(text, {x: app for app, a in apps.items() for x in a.get('domains', [])})
+
+    def count(self, text, apps):
+        for app in set(apps.values()):
+            self.found.setdefault(app, {'n': 0, 'wrong': 0, 'bad': 0, 'times': [0] * len(TIMES)})
+        now = {}
+        for row in self.ROW.finditer(text):
+            k = dict(re.findall(r'(\w+)="([^"]*)"', row[1]))
+            if k.get('handler') == 'subroute' and k.get('le') in TIMES:  # the outermost part of a site, so each request once
+                now[(k.get('host'), k.get('code', ''), k.get('method'), k.get('server'), k['le'])] = int(float(row[2]))
+        for key, v in now.items() if self.last is not None else ():
+            f, was = self.found.get(apps.get(key[0])), self.last.get(key, 0)
+            new = v - was if v >= was else v  # the door started again from nothing
+            if not f or not new:
+                continue
+            f['times'][TIMES.index(key[4])] += new  # each step also holds all faster ones; take() takes them apart
+            if key[4] == '+Inf':
+                f['n'] += new
+                f['bad'] += new if key[1][:1] == '5' else 0
+                f['wrong'] += new if key[1][:1] == '4' else 0
+        self.last = now
+
+    def take(self, app):
+        f = self.found.get(app)
+        return f and {**f, 'times': [max(0, n - (f['times'][i - 1] if i else 0)) for i, n in enumerate(f['times'])]}
+
+
+def quietly(step, *args, **more):
+    """For tidying up: it must not undo a release that works."""
+    try:
+        return step(*args, **more)
+    except Exception as err:
+        print(f'after publishing: {err}', flush=True)
+
+
+def may_publish():
+    """Asked again right before each step: the owner of this server may have taken it back a moment ago."""
+    return 'publish' in load().get('allow', [])
+
+
+class Publisher:
+    """Puts one release at a time online. The old one stays until the new one works."""
+    def __init__(self):
+        self.work, self.news, self.visits, self.said, self.sent = queue.Queue(), {}, Visits(), None, {}
+
+    def take(self, action, data):
+        """From VueDeck. A release answers at once, and how it goes is in the reports."""
+        if action == 'deploy':
+            d = wanted(data)
+            if d['release'] <= (published().get(d['app']) or {}).get('release', 0):
+                raise ValueError('This release is not newer than the one that runs.')
+            self.work.put(lambda: self.deploy(d))
+            return ''
+        if not isinstance(data, dict) or not isinstance(data.get('app'), str) or not SLUG.fullmatch(data['app']):
+            raise ValueError('There is no such app.')
+        done = queue.Queue()
+
+        def work():
+            try:
+                done.put(self.undeploy(data['app'], data.get('data') is True))
+            except Exception as err:
+                done.put(err)
+        self.work.put(work)
+        try:
+            err = done.get(timeout=40)
+        except queue.Empty:
+            raise TimeoutError('It is still being removed.') from None
+        if err:
+            raise err
+        return ''
+
+    def run(self):
+        for _ in range(30):
+            try:
+                self.recover()
+                break
+            except Exception as err:
+                print(f'cannot look at the apps: {err}', flush=True)
+                time.sleep(10)  # Docker is perhaps still starting
+        while True:
+            quietly(self.work.get())
+
+    def look(self):
+        """For the report."""
+        apps, said = published(), None
+        if apps:
+            try:
+                self.mend(apps)
+            except Exception as err:
+                said = f'the web server: {err}'
+            if said and said != self.said:
+                print(said, flush=True)
+            self.said = said
+            self.visits.read(apps)
+        out, self.sent = [], dict(self.news)
+        for app in sorted(set(apps) | set(self.sent)):
+            a = apps.get(app) or {}
+            out.append({'app': app, 'release': a.get('release', 0), 'digest': a.get('digest', ''), 'news': self.sent.get(app), 'visits': self.visits.take(app)})
+        return out
+
+    def told(self):
+        self.visits.found = {}
+        for app, news in self.sent.items():
+            if self.news.get(app) is news:  # nothing newer meanwhile
+                del self.news[app]
+
+    def mend(self, apps):
+        """After an update of VueDeck its web server is a new container that is in none of the networks."""
+        groups = {a['group'] for a in apps.values() if a.get('domains')}
+        if groups:
+            join_door(find_door(True), groups)
+
+    def tell(self, app, release, state, text=''):
+        self.news[app] = {'release': release, 'state': state, 'text': text}
+        print(f'{app} release {release}: {state}', flush=True)
+        wake.set()
+
+    def switch(self, app, text):
+        """Writes the site file of an app, or takes it away, and puts everything back when the door refuses."""
+        path = site_file(app)
+        before = read(path) if os.path.exists(path) else None
+        if before == text:
+            return
+        door = find_door(text is not None)
+        if door:
+            self.visits.read(published())  # taking on new files makes the door count from nothing
+        write(path, text) if text is not None else drop(path)
+        try:
+            if door:
+                reload_door(door)
+        except Exception:
+            write(path, before) if before is not None else drop(path)
+            raise
+
+    def deploy(self, d):
+        app, n = d['app'], d['release']
+        old = published().get(app) or {}
+        if n <= old.get('release', 0):
+            return
+        new = {'release': n, 'group': d['group'], 'domains': d['domains'] if d['copies'] else [], 'copies': d['copies'], 'digest': old.get('digest', ''), 'images': old.get('images', [])}
+        fresh, stopped, before, port = [], [], [], 0
+        try:
+            if not may_publish():
+                raise Failed('This server does not allow publishing any more.')
+            self.tell(app, n, 'pulling')
+            if d['copies']:
+                image = pull(d)
+                repo, tag = IMAGE.fullmatch(d['image']).groups()
+                new['digest'] = digest_of(image, repo)
+                known = [[x[0], x[1], x[2] or (None if d['digest'] else tag or 'latest')] for x in new['images'] if x[0] == image['Id']]
+                fetched = [[image['Id'], repo, None if d['digest'] else tag or 'latest']] if image.get('ours') else []  # others on this server may use the rest
+                new['images'] = (known or fetched) + [x for x in new['images'] if x[0] != image['Id']][:1]
+                port = port_of(d, image)
+            write(app_file(app), json.dumps({**old, 'next': new}))
+            make_network(d['group'])
+            before = of_app(app)
+            self.tell(app, n, 'starting')
+            for c in before if d['volumes'] else []:  # two copies must never write the same files
+                if c['State'] == 'running':
+                    stopped.append(c['Id'])
+                    stop(c['Id'])
+            for i in range(d['copies']):
+                fresh.append(create(d, image, i + 1))
+                docker('POST', f'/containers/{fresh[-1]}/start', timeout=60)
+            self.tell(app, n, 'checking')
+            for cid in fresh:
+                ready(cid, d, port)
+            for cid in fresh:
+                docker('POST', f'/containers/{cid}/update', body={'RestartPolicy': {'Name': 'unless-stopped'}})
+            if new['domains']:
+                join_door(find_door(True), [d['group']])
+            self.switch(app, site(d, port) if new['domains'] else None)
+        except Exception as err:
+            why = str(err) if isinstance(err, (Failed, Refused)) else f'Something went wrong on the server: {type(err).__name__}.'
+            said = last_lines(fresh[-1], d).strip() if fresh else ''
+            for cid in fresh:
+                quietly(remove, cid)
+            for cid in stopped:
+                quietly(docker, 'POST', f'/containers/{cid}/start', timeout=40)
+            if old:  # the next release that works also takes away the image of this one
+                old['images'] = old.get('images', []) + [x for x in new['images'] if x not in old.get('images', [])]
+            write(app_file(app), json.dumps(old)) if old else drop(app_file(app))
+            quietly(self.tidy)
+            return self.tell(app, n, 'failed', why + (f'\n\n{said}' if said else ''))
+        write(app_file(app), json.dumps(new))
+        self.tell(app, n, 'live')
+        for c in before:
+            quietly(stop, c['Id'])
+            quietly(remove, c['Id'])
+        kept = {x[0] for x in new['images']}
+        for cid, repo, tag in old.get('images', []):
+            if cid not in kept:
+                quietly(drop_image, cid, repo, tag)
+        quietly(self.tidy)
+
+    def undeploy(self, app, data):
+        if not may_publish():
+            raise PermissionError('This server does not allow that.')
+        self.switch(app, None)
+        for c in of_app(app):
+            stop(c['Id'])
+            remove(c['Id'])
+        for v in json.loads(docker('GET', f"/volumes?{label(f'{APP}={app}')}")).get('Volumes') or [] if data else []:
+            if (v.get('Labels') or {}).get(APP) == app:
+                docker('DELETE', f"/volumes/{v['Name']}")
+        drop(app_file(app))
+        self.news.pop(app, None)
+        self.visits.found.pop(app, None)
+        self.tidy()
+
+    def tidy(self):
+        """Networks nothing uses any more."""
+        used = {network_of(a['group']) for a in published().values()}
+        for net in json.loads(docker('GET', f"/networks?{label('vuedeck.group')}")):
+            if net['Name'] in used:
+                continue
+            for cid in json.loads(docker('GET', f"/networks/{net['Name']}")).get('Containers') or {}:
+                if cid == find_door(False):
+                    docker('POST', f"/networks/{net['Name']}/disconnect", body={'Container': cid, 'Force': True})
+            quietly(docker, 'DELETE', f"/networks/{net['Name']}")
+
+    def recover(self):
+        """The helper or the whole server stopped in the middle of a release."""
+        for app, a in published().items():
+            new = a.pop('next', None)
+            if not new:
+                continue
+            done = os.path.exists(site_file(app)) and f"vd-{app}-{new['release']}-" in read(site_file(app))  # only its last step was missing
+            keep = new if done else a
+            for c in of_app(app):
+                if c['Labels'].get(RELEASE) != str(keep.get('release')):
+                    remove(c['Id'])
+                elif c['State'] != 'running':
+                    docker('POST', f"/containers/{c['Id']}/start", timeout=40)
+            write(app_file(app), json.dumps(keep)) if keep else drop(app_file(app))
+            self.tell(app, new['release'], 'live' if done else 'failed', '' if done else 'The server was restarted in the middle of it.')
+            quietly(self.tidy)
+
+
+# ---- Tasks ----
+
+def do(task, allowed, publisher=None):
+    """One task from VueDeck. Everything about it is checked here again: VueDeck may be in the wrong hands."""
+    action, name = task.get('action'), task.get('service')
+    if not isinstance(action, str) or NEEDS.get(action) is None or NEEDS[action] not in allowed:
+        raise PermissionError('This server does not allow that.')
+    if NEEDS[action] == 'publish':
+        return publisher.take(action, task.get('data'))
+    if action == 'search' and name is None:
+        pass  # in all of them
+    elif not isinstance(name, str) or not NAME.fullmatch(name) or name not in (names() if action != 'search' else {x for pair in names().items() for x in pair}):
+        raise ValueError('There is no such service.')
+    if action == 'logs':
+        return logs(name)
+    if action == 'search':
+        word, since, until = task.get('word'), task.get('from'), task.get('to')
+        if not isinstance(word, str) or len(word) > 200 or not all(isinstance(t, (int, float)) and 0 < t < 1e11 for t in (since, until)):
+            raise ValueError('That cannot be searched.')
+        return search(word, name, since, until)
+    docker('POST', f'/containers/{name}/restart?t=10', timeout=35)
+    return ''
+
+
+wake = threading.Event()  # something changed: report now, not in a minute
+
+
+def tasks(publisher):
+    pause = 5
+    while True:
+        try:
+            config = load()
+            if not set(config.get('allow', [])) & set(NEEDS.values()):
+                time.sleep(30)  # nothing it could ask for: not even asking
+                continue
+            task = post(config['url'], '/helper/next', {}, config['key'], timeout=40).get('task')
+            pause = 5
+            if not task:
+                continue
+            answer = {'id': task.get('id')}
+            try:
+                answer['result'] = do(task, load().get('allow', []), publisher)  # it waited a while: read again what is allowed
+                print(f"done: {task.get('action')} {task.get('service') or ''}", flush=True)
+            except Exception as err:  # the reason goes back instead of a result
+                answer['error'] = str(err) or type(err).__name__
+            post(config['url'], '/helper/done', answer, config['key'])
+            if task.get('action') in ('restart', 'undeploy'):
+                wake.set()
+        except Exception:
+            time.sleep(pause)  # the reports say what is wrong with the connection
+            pause = min(60, pause * 2)
+
+
+def run():
+    # VueDeck's own installer says when it replaced its web server, so that the apps behind it are away only for a moment.
+    signal.signal(signal.SIGHUP, lambda *_: threading.Thread(target=wake.set).start())
+    publisher = Publisher()
+    threading.Thread(target=publisher.run, daemon=True).start()
+    threading.Thread(target=tasks, args=(publisher,), daemon=True).start()
+    machine, errors, said = Machine(), Errors(), None
+    time.sleep(2)
+    while True:
+        start = time.monotonic()
+        try:
+            config = load()
+            post(config['url'], '/helper/report', report(machine, config, errors, publisher), config['key'])
+            errors.found = {}
+            publisher.told()
+            state = 'connected'
+        except urllib.error.HTTPError as err:
+            state = 'VueDeck does not know this server any more. Add it again.' if err.code == 401 else f'VueDeck answered {err.code}'
+        except Exception as err:
+            state = f'no connection: {type(err).__name__}: {err}'
+        if state != said:
+            print(state, flush=True)
+            said = state
+        wake.wait(max(1, REPORT_S - (time.monotonic() - start)))
+        wake.clear()
+
+
+def main(args):
+    what = args[0] if args else ''
+    if what == 'run':
+        run()
+    elif what == 'join' and len(args) == 3:
+        url = clean_url(args[1])
+        try:
+            answer = post(url, '/helper/join', {'code': args[2]})
+        except urllib.error.HTTPError as err:
+            raise SystemExit('The code was used or is too old. Make a new one in VueDeck.' if err.code == 410 else f'VueDeck answered {err.code}.')
+        except OSError as err:
+            raise SystemExit(f'No connection to {url}: {err}')
+        try:
+            allow = load().get('allow', [])
+        except (OSError, ValueError):
+            allow = []
+        save({'url': url, 'key': answer['key'], 'allow': allow})
+        print(f"Connected to {url} as \"{answer['name']}\".")
+    elif what == 'allow' and len(args) > 1 and (args[1:] == ['nothing'] or all(a in CAN for a in args[1:])):
+        save({**load(), 'allow': [a for a in CAN if a in args[1:]]})
+        print('VueDeck may now ' + ('only watch.' if args[1:] == ['nothing'] else 'watch, and: ' + ', '.join(a for a in CAN if a in args[1:]) + '.'))
+    elif what == 'url' and len(args) == 2:
+        save({**load(), 'url': clean_url(args[1])})
+        print('Changed.')
+    else:
+        raise SystemExit('Use:\n  vuedeck-helper allow nothing          VueDeck only watches (the start)\n  vuedeck-helper allow errors logs restart publish\n                                        it may also receive errors, read logs, restart services and put apps online; name only what you want\n  vuedeck-helper url https://...        VueDeck moved to another address')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
