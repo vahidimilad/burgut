@@ -17,13 +17,11 @@ jobs:
   helper:
     runs-on: ubuntu-latest
     strategy:
-      matrix: { python: ["3.9", "3.13"] }
+      matrix: { python: ["3.9", "3.13"] } # 3.9: the oldest Python the helper supports on servers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with: { python-version: "${{ matrix.python }}" }
-      - run: python3 helper/test_helper.py
+      - run: docker run --rm -v "$PWD:/v:ro" -e PYTHONDONTWRITEBYTECODE=1 "python:${{ matrix.python }}-slim" python3 /v/helper/test_helper.py
   scripts:
     runs-on: ubuntu-latest
     steps:
