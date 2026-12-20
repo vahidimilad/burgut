@@ -10,6 +10,8 @@ export const loadPages = (origin) => new Map([
   ['/deck.css', part(file('./pages/deck.css'), 'text/css')],
   ['/deck.js', part(file('./pages/deck.js'), 'text/javascript')],
   ['/apps.js', part(file('./pages/apps.js'), 'text/javascript')],
+  ['/care.js', part(file('./pages/care.js'), 'text/javascript')],
+  ['/shell.js', part(file('./pages/shell.js'), 'text/javascript')],
   ['/kit.js', part(file('./pages/kit.js'), 'text/javascript')],
   ['/helper/install.sh', part(file('../../helper/install.sh').replaceAll('{{ORIGIN}}', () => origin), 'text/plain')],
   ['/helper/helper.py', part(file('../../helper/helper.py'), 'text/plain')],

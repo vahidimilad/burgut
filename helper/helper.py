@@ -3,32 +3,42 @@
 
 It calls VueDeck; nothing can call it, and it opens no port. It reports how the server is. Only when the owner of
 this server allowed it with "vuedeck-helper allow", it also reads and searches the logs of Docker services (logs),
-restarts a Docker service (restart), sends the errors it finds in the logs, with personal details hidden (errors), and
-puts apps online (publish). VueDeck cannot change this file or its settings. Needs only Python 3.9 or newer.
+restarts a Docker service (restart), sends the errors it finds in the logs, with personal details hidden (errors), puts
+apps online and takes care of their backups and timed jobs (publish), and opens a command window for an owner (shell).
+VueDeck cannot change this file or its settings. Needs only Python 3.9 or newer, and openssl for backups.
 """
 import base64
+import codecs
 import collections
+import gzip
 import hashlib
+import hmac
 import http.client
+import io
 import json
 import os
 import queue
 import re
+import select
+import shutil
 import signal
 import socket
+import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 CONFIG = os.environ.get('VUEDECK_CONFIG', '/etc/vuedeck/helper.json')
 DOCKER = os.environ.get('VUEDECK_DOCKER', '/var/run/docker.sock')
 STATE = os.environ.get('VUEDECK_STATE', '/var/lib/vuedeck')  # what is published here
-CAN = ('logs', 'restart', 'errors', 'publish')
-NEEDS = {'logs': 'logs', 'search': 'logs', 'restart': 'restart', 'deploy': 'publish', 'undeploy': 'publish'}  # what each task must be allowed
+CAN = ('logs', 'restart', 'errors', 'publish', 'shell')
+NEEDS = {'logs': 'logs', 'search': 'logs', 'restart': 'restart', 'deploy': 'publish', 'undeploy': 'publish', 'backup': 'publish', 'job': 'publish', 'shell': 'shell'}  # what each task must be allowed
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
 REPORT_S, LOG_LINES, LOG_BYTES = 60, 300, 200_000
 SEARCH_LINES, SEARCH_S, MORE = 500, 30, 6
@@ -457,6 +467,7 @@ def address(family, far):
 
 def report(machine, config, errors, publisher):
     r = {'helper': VERSION, 'allow': [a for a in CAN if a in config.get('allow', [])], **machine.look(), 'docker': 'no', 'services': [],
+         'doing': sorted(publisher.doing), 'care': publisher.results(),
          'ip': address(socket.AF_INET, '192.0.2.1'), 'ip6': address(socket.AF_INET6, '2001:db8::1')}
     if os.path.exists(DOCKER):
         try:
@@ -541,7 +552,11 @@ def wanted(d):
     need(not g('volumes') or g('copies') <= 1, 'several copies cannot share a folder')
     login = g('login')
     need(login is None or (isinstance(login, list) and len(login) == 2 and all(text(x, 5000) for x in login)), 'the registry login')
-    return {k: g(k) for k in ('app', 'group', 'alias', 'release', 'image', 'digest', 'copies', 'port', 'memory', 'cpu', 'check', 'domains', 'env', 'volumes', 'command', 'login')}
+    back = g('restore')
+    if back is not None:
+        need(isinstance(back, dict) and words(back.get('name'), COPY) and g('volumes') and g('copies') == 1, 'the backup')
+        back = {**wanted_copy({**back, 'app': g('app'), 'drop': []}), 'name': back['name']}
+    return {'restore': back, **{k: g(k) for k in ('app', 'group', 'alias', 'release', 'image', 'digest', 'copies', 'port', 'memory', 'cpu', 'check', 'domains', 'env', 'volumes', 'command', 'login')}}
 
 
 def write(path, text):
@@ -560,6 +575,11 @@ def drop(path):
 
 def app_file(app):
     return f'{STATE}/apps/{app}.json'
+
+
+def kept_file(app):
+    """Which volumes an app had that was removed without its files."""
+    return f'{STATE}/kept/{app}.json'
 
 
 def site_file(app):
@@ -725,7 +745,7 @@ def create(d, image, i):
             'NetworkMode': net, 'RestartPolicy': {'Name': 'no'},  # only once it works: a failure must show
             'Memory': memory, 'MemorySwap': memory, 'NanoCpus': int(d['cpu'] * 1e9), 'PidsLimit': 512, 'Init': True,
             'CapDrop': ['ALL'], 'CapAdd': CAPS, 'SecurityOpt': ['no-new-privileges:true'], 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '3'}},
-            'Mounts': [{'Type': 'volume', 'Source': f"vd_{d['app']}_{v}", 'Target': path, 'VolumeOptions': {'Labels': {APP: d['app']}}} for v, path in d['volumes']],
+            'Mounts': [{'Type': 'volume', 'Source': d['real'][v], 'Target': path, 'VolumeOptions': {'Labels': {APP: d['app']}, 'NoCopy': v in d['fresh']}} for v, path in d['volumes']],
         },
         'NetworkingConfig': {'EndpointsConfig': {net: {'Aliases': [d['alias']]}}},
     }
@@ -781,10 +801,10 @@ def ready(cid, d, port):
         time.sleep(0.5)
 
 
-def last_lines(cid, d):
+def last_lines(cid, d, most=15):
     """What a copy that failed wrote last, without personal details and without its own secrets."""
     try:
-        said = '\n'.join(text for _, text in lines(cid, tail=15))
+        said = '\n'.join(text for _, text in lines(cid, tail=most))
     except (RuntimeError, OSError):
         return ''
     for secret in sorted({x for _, v, hidden in d['env'] if hidden for x in spellings(v) if len(x) >= 4}, key=len, reverse=True):
@@ -925,13 +945,496 @@ def may_publish():
     return 'publish' in load().get('allow', [])
 
 
+# ---- Backups ----
+# One file for each backup: tar, gzip, and then encrypted the way "openssl enc" does it, so it can be opened without VueDeck:
+#   openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 -md sha256 -pass file:key.txt -in FILE | tar -xz
+# The end of its name is a keyed sum of the encrypted file. A file that was changed or damaged is never used.
+
+ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{7,42}')
+KEY = re.compile(r'[A-Za-z0-9_-]{43}')
+COPY = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{32}\.vdb')
+LINK = re.compile(r'https://([a-z0-9.-]{1,253}(?::\d{1,5})?)(/[\x21-\x7e]{1,6000})')  # to one file in the storage
+FREE, PART = 500_000_000, 64_000_000
+
+
+def wanted_copy(d):
+    """What VueDeck wants backed up, checked."""
+    def need(ok):
+        if not ok:
+            raise ValueError('This cannot be backed up.')
+
+    def words(v, pattern):
+        return isinstance(v, str) and pattern.fullmatch(v) is not None
+    need(isinstance(d, dict))
+    drops = d.get('drop')
+    need(words(d.get('app'), SLUG) and words(d.get('id'), ID) and words(d.get('key'), KEY))
+    need(isinstance(drops, list) and len(drops) <= 200 and all(words(x, COPY) for x in drops))
+    need(isinstance(d.get('away'), bool))
+    return {'app': d['app'], 'id': d['id'], 'key': d['key'], 'away': d['away'], 'drop': drops, 'look': d.get('look') is True}
+
+
+def thrice(step):
+    """A line that broke, or somebody who was busy for a moment."""
+    for left in (2, 1, 0):
+        try:
+            return step()
+        except Failed as err:
+            if not left or not re.search(r'answered (429|5\d\d)', str(err)):
+                raise
+        except (OSError, http.client.HTTPException) as err:
+            if not left:
+                raise Failed(f'The storage could not be reached: {type(err).__name__}.') from None
+        time.sleep(5)
+
+
+class Pace:
+    """Ends a transfer that goes on forever with a few bytes at a time."""
+    def __init__(self):
+        self.began, self.n = time.monotonic(), 0
+
+    def add(self, n):
+        self.n += n
+        t = time.monotonic() - self.began
+        if t > 300 and self.n < t * 20_000:
+            raise Failed('The storage is too slow.')
+
+
+class Away:
+    """The storage away from this server. VueDeck gives a link for each step, which works for one file and one hour. So
+    this server never has the login of the storage, and can delete nothing there."""
+    def __init__(self, app):
+        self.app = app
+
+    def ask(self, op, name, **more):
+        def step():
+            config = load()
+            try:
+                return post(config['url'], '/helper/storage', {'op': op, 'app': self.app, 'name': name, **more}, config['key'], timeout=660)
+            except urllib.error.HTTPError as err:
+                raise Failed(f'VueDeck answered {err.code}.') from None
+        got = thrice(step)
+        if got.get('error'):
+            raise Failed(str(got['error'])[:300])
+        return got
+
+    def send(self, method, url, want, part=None):
+        link = LINK.fullmatch(str(url))
+        if not link:
+            raise Failed('VueDeck gave no link to the storage.')
+
+        def step():
+            c = http.client.HTTPSConnection(link[1], timeout=60)
+            try:
+                c.request(method, link[2], part.again() if part else None, {'Content-Length': str(part.size)} if part else {})
+                r = c.getresponse()
+                if r.status >= 300:
+                    code = re.search(rb'<Code>(\w{1,60})</Code>', r.read(5000))
+                    raise Failed(f"The storage answered {r.status}{' ' + code[1].decode() if code else ''}.")
+                return want(r)
+            finally:
+                c.close()
+        return thrice(step)
+
+    def put(self, name, path):
+        size = os.path.getsize(path)
+        if size <= PART:
+            self.send('PUT', self.ask('put', name)['url'], lambda r: r.read(1_000_000), Part(path, 0, size))
+            self.ask('end', name, size=size)
+            return
+        up, tags, piece = self.ask('parts', name)['upload'], [], max(PART, size // 1000 + 1)
+        try:
+            for i, at in enumerate(range(0, size, piece)):
+                url = self.ask('part', name, upload=up, n=i + 1)['url']
+                tags.append(self.send('PUT', url, lambda r: (r.read(1_000_000), r.getheader('ETag') or '')[1], Part(path, at, min(piece, size - at))))
+            self.ask('end', name, size=size, upload=up, tags=tags)
+        except Exception:
+            quietly(self.ask, 'stop', name, upload=up)  # parts left behind would cost money
+            raise
+
+    def get(self, name, path):
+        got = self.ask('get', name)
+        most = got.get('bytes') if isinstance(got.get('bytes'), int) else None
+
+        def want(r):
+            with open(path, 'wb') as f:
+                out, pace = Room(f), Pace()
+                for b in iter(lambda: r.read(262_144), b''):
+                    out.write(b)
+                    pace.add(len(b))
+                    if most is not None and pace.n > most:
+                        raise Failed('The storage gave back something else.')
+        self.send('GET', got['url'], want)
+
+
+class Part:
+    """A piece of a file, to send."""
+    def __init__(self, path, at, size):
+        self.path, self.at, self.size, self.f, self.left = path, at, size, None, 0
+
+    def again(self):
+        self.f = self.f or open(self.path, 'rb')
+        self.f.seek(self.at)
+        self.left, self.pace = self.size, Pace()
+        return self
+
+    def read(self, n=65536):
+        b = self.f.read(min(n, self.left))
+        self.left -= len(b)
+        self.pace.add(len(b))
+        return b
+
+
+class Room:
+    """Writes on while the server still has room on its disk."""
+    def __init__(self, f):
+        self.f, self.n = f, FREE
+
+    def write(self, b):
+        self.n += len(b)
+        if self.n > 32_000_000:
+            self.n, disk = 0, os.statvfs(STATE)
+            if disk.f_bavail * disk.f_frsize < FREE:
+                raise Failed('The disk of the server is nearly full.')
+        return self.f.write(b)
+
+    def flush(self):
+        self.f.flush()
+
+
+def copy_file(app, name):
+    return f'{STATE}/backups/{app}/{name}'
+
+
+def openssl(way, key, **pipes):
+    try:
+        return subprocess.Popen(['openssl', 'enc', way, '-aes-256-ctr', '-pbkdf2', '-iter', '200000', '-md', 'sha256', '-pass', 'env:VUEDECK_KEY'],
+                                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'VUEDECK_KEY': key}, stderr=subprocess.DEVNULL, **pipes)
+    except FileNotFoundError:
+        raise Failed('The program openssl is missing on this server. On Ubuntu or Debian: sudo apt-get install -y openssl') from None
+
+
+def seal_of(path, key):
+    h = hmac.new(b'vuedeck backup ' + key.encode(), digestmod='sha256')
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(262_144), b''):
+            h.update(b)
+    return h.hexdigest()[:32]
+
+
+def jobs_of(app):
+    return [c for c in containers(f'{JOB}={app}') if c['Names'][0].startswith(f'/vd_job_{app}_')]
+
+
+def renamed(m, name):
+    """An entry under another name. What says the old name in longer form must go too."""
+    m.pax_headers = {k: v for k, v in m.pax_headers.items() if k not in ('path', 'linkpath', 'size')}
+    m.name = name
+    return m
+
+
+def pack(app, key):
+    """Makes a backup of every kept folder of an app. The app stands still while its files are read, so a database is
+    copied as if the power went off at one moment, which databases are made to survive."""
+    mine = of_app(app)
+    if not mine:
+        raise Failed('The app is paused, so its files cannot be read. Give it one copy first.')
+    mounts = json.loads(docker('GET', f"/containers/{mine[0]['Id']}/json"))['Mounts']
+    folders = sorted((m['Name'].split('_')[2], m['Destination']) for m in mounts if m['Type'] == 'volume' and m['Name'].startswith(f'vd_{app}_'))
+    if not folders:
+        raise Failed('The app keeps no folder, so there is nothing to back up.')
+    part, files, size, frozen, still, p = copy_file(app, 'part'), 0, 0, [], 0, None
+    os.makedirs(os.path.dirname(part), mode=0o700, exist_ok=True)
+    disk = os.statvfs(STATE)
+    room = disk.f_blocks * disk.f_frsize
+    try:
+        with open(part, 'wb') as out:
+            p = openssl('-e', key, stdin=subprocess.PIPE, stdout=out)
+            with gzip.GzipFile('', 'wb', 1, Room(p.stdin)) as z, tarfile.open(fileobj=z, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+                began = time.monotonic()
+                try:
+                    for c in mine + jobs_of(app):
+                        if c['State'] == 'running':
+                            frozen.append(c['Id'])
+                            docker('POST', f"/containers/{c['Id']}/pause", timeout=30)
+                    for name, path in folders:
+                        for src, m in folder_of(mine[0]['Id'], path):
+                            if m.islnk():
+                                m.linkname = f"{name}/{m.linkname.partition('/')[2]}"
+                            if size + m.size > room:  # files full of nothing, which would keep this server busy for days
+                                raise Failed('The files of the app say they are larger than the whole disk.')
+                            renamed(m, '/'.join(x for x in (name, m.name.partition('/')[2]) if x))
+                            tar.addfile(m, src.extractfile(m) if m.isreg() else None)
+                            tar.members = []
+                            files, size = files + 1, size + m.size
+                finally:
+                    for cid in frozen:
+                        go_on(cid)
+                    still = time.monotonic() - began if frozen else 0
+            p.stdin.close()
+            if p.wait(60):
+                raise Failed('The backup could not be encrypted.')
+            os.fsync(out.fileno())
+        name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{seal_of(part, key)}.vdb"
+        if look_in(part, key) != (files, size):
+            raise Failed('The new backup cannot be read back.')
+        os.replace(part, copy_file(app, name))
+        return {'name': name, 'bytes': os.path.getsize(copy_file(app, name)), 'files': files, 'size': size, 'still': round(still, 1)}
+    except OSError as err:
+        raise Failed(f'The backup could not be written: {type(err).__name__}.') from None
+    finally:
+        if p and p.poll() is None:
+            p.kill()
+            p.wait()
+        drop(part)
+
+
+def go_on(cid):
+    """An app must never be left standing still."""
+    for _ in range(10):
+        try:
+            docker('POST', f'/containers/{cid}/unpause', timeout=30)
+            return
+        except Refused as err:
+            if err.status == 404 or 'not paused' in str(err):
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+
+
+def folder_of(cid, path):
+    """Every entry of a folder of a container. Docker names them after the last part of the path."""
+    c = UnixHTTP(120)
+    try:
+        c.request('GET', f'/containers/{cid}/archive?path={urllib.parse.quote(path)}')
+        r = c.getresponse()
+        if r.status >= 400:
+            raise Refused(r.status, r.read(10_000))
+        with tarfile.open(fileobj=r, mode='r|') as src:
+            for m in src:
+                yield src, m
+                src.members = []
+    finally:
+        c.close()
+
+
+def inside(path, key):
+    """Every entry of a backup."""
+    with open(path, 'rb') as f:
+        p = openssl('-d', key, stdin=f, stdout=subprocess.PIPE)
+        try:
+            with gzip.GzipFile(fileobj=p.stdout) as z, tarfile.open(fileobj=z, mode='r|') as src:
+                for m in src:
+                    yield src, m
+                    src.members = []
+        except (EOFError, OSError, tarfile.TarError, zlib.error) as err:
+            raise Failed('The backup cannot be read. Is it the right key?') from err
+        finally:
+            p.stdout.close()
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+
+def look_in(path, key):
+    """Reads a backup to its end: (entries, bytes)."""
+    files = size = 0
+    for src, m in inside(path, key):
+        files, size = files + 1, size + m.size
+        if m.isreg():
+            f = src.extractfile(m)
+            while f.read(262_144):
+                pass
+    return files, size
+
+
+def bring(t, name, again=False):
+    """The file of a backup, from this server or from the storage, with its seal checked."""
+    path = copy_file(t['app'], name)
+    if again or not os.path.exists(path):
+        if not t['away']:
+            raise Failed('This backup is not on the server any more.')
+        path = copy_file(t['app'], 'fetched')
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        Away(t['app']).get(name, path)
+    if not hmac.compare_digest(seal_of(path, t['key']), name[-36:-4]):
+        raise Failed('This backup is damaged, or it was made with another key.')
+    return path
+
+
+class Into:
+    """Puts entries into a folder of a container that does not run."""
+    def __init__(self, cid, path):
+        self.c = UnixHTTP(600)
+        self.c.putrequest('PUT', f'/containers/{cid}/archive?path={urllib.parse.quote(path)}')
+        self.c.putheader('Content-Type', 'application/x-tar')
+        self.c.putheader('Transfer-Encoding', 'chunked')
+        self.c.endheaders()
+        self.tar = tarfile.open(fileobj=self, mode='w|', format=tarfile.PAX_FORMAT)
+
+    def write(self, b):
+        if b:
+            self.c.send(b'%x\r\n' % len(b) + b + b'\r\n')
+        return len(b)
+
+    def end(self):
+        try:
+            self.tar.close()
+            self.c.send(b'0\r\n\r\n')
+            r = self.c.getresponse()
+            if r.status >= 400:
+                raise Refused(r.status, r.read(10_000))
+        finally:
+            self.c.close()
+
+
+def fill(cid, where, path, key):
+    """Puts a backup into the new folders of a container that was not started yet. `where` is folder → path."""
+    now, into = None, None
+    try:
+        for src, m in inside(path, key):
+            name, _, rest = m.name.partition('/')
+            if name != now:
+                if into:
+                    into.end()
+                now, into = name, Into(cid, where[name]) if name in where else None
+            if not into:
+                continue
+            if m.islnk():
+                m.linkname = m.linkname.partition('/')[2]
+            into.tar.addfile(renamed(m, rest or '.'), src.extractfile(m) if m.isreg() else None)
+            into.tar.members = []
+        if into:
+            into.end()
+    except BrokenPipeError:
+        raise Failed('Docker did not take the files.') from None
+
+
+def drop_volume(app, name):
+    if (json.loads(docker('GET', f'/volumes/{name}')).get('Labels') or {}).get(APP) == app:
+        docker('DELETE', f'/volumes/{name}')
+
+
+# ---- Timed jobs ----
+
+JOB, AT_ONCE = 'vuedeck.job', 3
+
+
+def wanted_job(d):
+    g = d.get if isinstance(d, dict) else lambda _: None
+
+    def words(v, most):
+        return isinstance(v, list) and len(v) <= most and all(isinstance(x, str) and len(x) <= 4000 and '\0' not in x for x in v)
+    if not (all(isinstance(g(k), str) for k in ('app', 'job', 'id')) and SLUG.fullmatch(g('app')) and SLUG.fullmatch(g('job')) and ID.fullmatch(g('id')) and g('command') and words(g('command'), 100)
+            and words(g('hide'), 200) and isinstance(g('minutes'), int) and not isinstance(g('minutes'), bool) and 1 <= g('minutes') <= 360):
+        raise ValueError('This job cannot be run.')
+    return {k: g(k) for k in ('app', 'job', 'id', 'command', 'minutes', 'hide')}
+
+
+def run_job(t):
+    """Runs a command in a container of its own: the image, settings, folders and limits of the app, but not the name of
+    the app on its network, so no visitor ends up in it."""
+    live = next((c for c in of_app(t['app']) if c['State'] in ('running', 'paused')), None)
+    if not live:
+        raise Failed('The app does not run, so its job cannot.')
+    like = json.loads(docker('GET', f"/containers/{live['Id']}/json"))
+    host, name, env = like['HostConfig'], f"vd_job_{t['app']}_{t['job']}", like['Config'].get('Env') or []
+    quietly(remove, name)  # of a run that was cut off
+    cid = json.loads(docker('POST', f'/containers/create?name={name}', timeout=60, body={
+        'Image': like['Image'], 'Env': env, 'Cmd': t['command'], 'Healthcheck': {'Test': ['NONE']},
+        'Labels': {**{k: '' for k in like['Config'].get('Labels') or {} if k.lower().startswith(('vuedeck.', 'com.docker.'))}, JOB: t['app']},
+        'HostConfig': {
+            'NetworkMode': host['NetworkMode'], 'RestartPolicy': {'Name': 'no'}, 'Memory': host['Memory'], 'MemorySwap': host['Memory'], 'NanoCpus': host['NanoCpus'], 'PidsLimit': 512, 'Init': True,
+            'CapDrop': ['ALL'], 'CapAdd': CAPS, 'SecurityOpt': ['no-new-privileges:true'], 'LogConfig': {'Type': 'json-file', 'Config': {'max-size': '10m', 'max-file': '1'}},
+            'Mounts': [{'Type': 'volume', 'Source': m['Name'], 'Target': m['Destination']} for m in like['Mounts'] if m['Type'] == 'volume' and m['Name'].startswith(f"vd_{t['app']}_")],
+        }}))['Id']
+    try:
+        docker('POST', f'/containers/{cid}/start', timeout=60)
+        ends, late = time.monotonic() + t['minutes'] * 60, False
+        while True:
+            state = json.loads(docker('GET', f'/containers/{cid}/json'))['State']
+            if state['Status'] in ('exited', 'dead'):
+                break
+            if time.monotonic() > ends and state['Status'] == 'running':
+                late = True
+                stop(cid)
+            time.sleep(1)
+        said, code = last_lines(cid, {'env': [['', x.partition('=')[2], x.partition('=')[0] in t['hide']] for x in env]}, 40).strip(), state.get('ExitCode', 0)
+        why = f"It was stopped after {t['minutes']} minute{'' if t['minutes'] == 1 else 's'}." if late else 'It needs more memory than the app may use.' if state.get('OOMKilled') else f'It ended with code {code}.' if code else ''
+        return {'state': 'failed' if why else 'good', 'code': code, 'text': '\n\n'.join(x for x in (why, said) if x)}
+    finally:
+        quietly(remove, cid)
+
+
 class Publisher:
     """Puts one release at a time online. The old one stays until the new one works."""
     def __init__(self):
         self.work, self.news, self.visits, self.said, self.sent = queue.Queue(), {}, Visits(), None, {}
+        self.doing, self.listed, self.slots = set(), [], threading.Semaphore(AT_ONCE)
+        self.done, self.lock = json.loads(read(f'{STATE}/ended.json')) if os.path.exists(f'{STATE}/ended.json') else {}, threading.Lock()
+
+    def end(self, i, how):
+        """How something ended. It is written down too, because the helper may restart before VueDeck knows."""
+        with self.lock:
+            self.done[i] = {'id': i, **how}
+            write(f'{STATE}/ended.json', json.dumps(self.done))
+
+    def results(self):
+        """How backups and jobs ended, for the report."""
+        self.listed, size = [], 0
+        for i in list(self.done)[:100]:
+            size += len(json.dumps(self.done[i]))
+            if self.listed and size > 150_000:  # the rest comes with the next report
+                break
+            self.listed.append(i)
+        return [self.done[i] for i in self.listed]
+
+    def care(self, run, t):
+        """Runs a backup or a job, and keeps how it ended until VueDeck knows."""
+        try:
+            if not may_publish():
+                raise Failed('This server does not allow that any more.')
+            end = {'state': 'good', 'text': '', **run(t)}
+        except Exception as err:
+            end = {'state': 'failed', 'text': str(err) if isinstance(err, (Failed, Refused)) else f'Something went wrong on the server: {type(err).__name__}.'}
+        self.end(t['id'], end)
+        self.doing.discard(t['id'])
+        wake.set()
+
+    def backup(self, t):
+        made = {**pack(t['app'], t['key']), 'dropped': []}
+        try:
+            if t['away']:
+                Away(t['app']).put(made['name'], copy_file(t['app'], made['name']))
+                made['away'] = True
+                if t['look']:  # now and then the copy away from here is fetched again and read to its end
+                    look_in(bring(t, made['name'], again=True), t['key'])
+                    made['looked'] = True
+            for name in t['drop']:
+                drop(copy_file(t['app'], name))
+                made['dropped'].append(name)
+        except Failed as err:
+            made['text'] = str(err)  # it is still good here
+        finally:
+            drop(copy_file(t['app'], 'fetched'))
+        return made
 
     def take(self, action, data):
         """From VueDeck. A release answers at once, and how it goes is in the reports."""
+        if action == 'backup':
+            t = wanted_copy(data)
+            self.doing.add(t['id'])
+            self.work.put(lambda: self.care(self.backup, t))  # in one line with the releases, so never in the middle of one
+            return ''
+        if action == 'job':
+            t = wanted_job(data)
+
+            def job():
+                with self.slots:
+                    self.care(run_job, t)
+            self.doing.add(t['id'])
+            threading.Thread(target=job, daemon=True).start()
+            return ''
         if action == 'deploy':
             d = wanted(data)
             if d['release'] <= (published().get(d['app']) or {}).get('release', 0):
@@ -987,6 +1490,11 @@ class Publisher:
 
     def told(self):
         self.visits.found = {}
+        if self.listed:
+            with self.lock:
+                for i in self.listed:
+                    self.done.pop(i, None)
+                write(f'{STATE}/ended.json', json.dumps(self.done))
         for app, news in self.sent.items():
             if self.news.get(app) is news:  # nothing newer meanwhile
                 del self.news[app]
@@ -1025,7 +1533,11 @@ class Publisher:
         if n <= old.get('release', 0):
             return
         new = {'release': n, 'group': d['group'], 'domains': d['domains'] if d['copies'] else [], 'copies': d['copies'], 'digest': old.get('digest', ''), 'images': old.get('images', [])}
-        fresh, stopped, before, port = [], [], [], 0
+        fresh, stopped, before, port, back, saved = [], [], [], 0, d['restore'], None
+        kept = json.loads(read(kept_file(app))) if not old and os.path.exists(kept_file(app)) else {}
+        folders = {**kept, **(old.get('volumes') or {})}
+        was = {v: folders.get(v, f'vd_{app}_{v}') for v, _ in d['volumes']}
+        d['real'], d['fresh'] = dict(was), []  # a restore fills new volumes, so the old ones stay whole until it worked
         try:
             if not may_publish():
                 raise Failed('This server does not allow publishing any more.')
@@ -1038,6 +1550,13 @@ class Publisher:
                 fetched = [[image['Id'], repo, None if d['digest'] else tag or 'latest']] if image.get('ours') else []  # others on this server may use the rest
                 new['images'] = (known or fetched) + [x for x in new['images'] if x[0] != image['Id']][:1]
                 port = port_of(d, image)
+            if back:
+                back['path'] = bring(back, back['name'])
+                d['fresh'] = sorted({m.name.partition('/')[0] for _, m in inside(back['path'], back['key'])} & set(was))
+                if not d['fresh']:
+                    raise Failed('This backup has none of the folders that the app keeps now.')
+                d['real'].update({v: f'vd_{app}_{v}_{n}-{os.urandom(4).hex()}' for v in d['fresh']})  # a name that was never used
+            new['volumes'], new['fresh'] = {**folders, **d['real']}, [d['real'][v] for v in d['fresh']]
             write(app_file(app), json.dumps({**old, 'next': new}))
             make_network(d['group'])
             before = of_app(app)
@@ -1046,8 +1565,14 @@ class Publisher:
                 if c['State'] == 'running':
                     stopped.append(c['Id'])
                     stop(c['Id'])
+            if back and before:
+                for c in jobs_of(app):
+                    stop(c['Id'])
+                saved = {'id': back['id'], 'state': 'good', 'text': '', **pack(app, back['key'])}  # so that nothing is lost by going back
             for i in range(d['copies']):
                 fresh.append(create(d, image, i + 1))
+                if back:
+                    fill(fresh[-1], {v: path for v, path in d['volumes'] if v in d['fresh']}, back['path'], back['key'])
                 docker('POST', f'/containers/{fresh[-1]}/start', timeout=60)
             self.tell(app, n, 'checking')
             for cid in fresh:
@@ -1062,6 +1587,9 @@ class Publisher:
             said = last_lines(fresh[-1], d).strip() if fresh else ''
             for cid in fresh:
                 quietly(remove, cid)
+            for v in d['fresh']:
+                quietly(drop_volume, app, d['real'][v])
+            self.saved(back, saved)
             for cid in stopped:
                 quietly(docker, 'POST', f'/containers/{cid}/start', timeout=40)
             if old:  # the next release that works also takes away the image of this one
@@ -1069,27 +1597,47 @@ class Publisher:
             write(app_file(app), json.dumps(old)) if old else drop(app_file(app))
             quietly(self.tidy)
             return self.tell(app, n, 'failed', why + (f'\n\n{said}' if said else ''))
+        new.pop('fresh', None)
         write(app_file(app), json.dumps(new))
+        drop(kept_file(app))
+        quietly(self.saved, back, saved)  # before the rest: VueDeck must know this copy when it hears that the release is live
         self.tell(app, n, 'live')
         for c in before:
             quietly(stop, c['Id'])
             quietly(remove, c['Id'])
+        for v in d['fresh'] if saved else []:  # what was in them is in the backup made a moment ago
+            quietly(drop_volume, app, was[v])
         kept = {x[0] for x in new['images']}
         for cid, repo, tag in old.get('images', []):
             if cid not in kept:
                 quietly(drop_image, cid, repo, tag)
         quietly(self.tidy)
 
+    def saved(self, back, made):
+        """The backup made before a restore, for the report."""
+        if back:
+            drop(copy_file(back['app'], 'fetched'))
+            self.end(back['id'], made or {'state': 'none'})
+            wake.set()
+
     def undeploy(self, app, data):
         if not may_publish():
             raise PermissionError('This server does not allow that.')
         self.switch(app, None)
+        for c in jobs_of(app):
+            remove(c['Id'])
         for c in of_app(app):
             stop(c['Id'])
             remove(c['Id'])
         for v in json.loads(docker('GET', f"/volumes?{label(f'{APP}={app}')}")).get('Volumes') or [] if data else []:
             if (v.get('Labels') or {}).get(APP) == app:
                 docker('DELETE', f"/volumes/{v['Name']}")
+        folders = (published().get(app) or {}).get('volumes')
+        if data:
+            shutil.rmtree(f'{STATE}/backups/{app}', ignore_errors=True)
+            drop(kept_file(app))
+        elif folders:  # after a restore they have other names, which the app needs when it comes back
+            write(kept_file(app), json.dumps(folders))
         drop(app_file(app))
         self.news.pop(app, None)
         self.visits.found.pop(app, None)
@@ -1107,8 +1655,16 @@ class Publisher:
             quietly(docker, 'DELETE', f"/networks/{net['Name']}")
 
     def recover(self):
-        """The helper or the whole server stopped in the middle of a release."""
+        """The helper or the whole server stopped in the middle of something."""
+        for c in containers(JOB):
+            if c['Names'][0].startswith('/vd_job_'):
+                quietly(remove, c['Id'])
         for app, a in published().items():
+            for c in of_app(app):
+                if c['State'] == 'paused':  # for a backup
+                    go_on(c['Id'])
+            for left in ('part', 'fetched'):
+                drop(copy_file(app, left))
             new = a.pop('next', None)
             if not new:
                 continue
@@ -1117,11 +1673,117 @@ class Publisher:
             for c in of_app(app):
                 if c['Labels'].get(RELEASE) != str(keep.get('release')):
                     remove(c['Id'])
-                elif c['State'] != 'running':
+                elif c['State'] not in ('running', 'paused'):
                     docker('POST', f"/containers/{c['Id']}/start", timeout=40)
+            if done:
+                keep.pop('fresh', None)
             write(app_file(app), json.dumps(keep)) if keep else drop(app_file(app))
+            for real in new.get('fresh', []) if not done else []:  # of a restore that did not end
+                quietly(drop_volume, app, real)
             self.tell(app, new['release'], 'live' if done else 'failed', '' if done else 'The server was restarted in the middle of it.')
             quietly(self.tidy)
+
+
+# ---- The command window ----
+
+IDLE_S, ALONE_S, WINDOW_S = 600, 3600, 4 * 3600  # nothing happens; nobody types; at most
+
+
+def pty_mode():
+    """A root shell for the window. It runs in a unit of its own, outside the narrow limits of the helper."""
+    import fcntl, pty, struct, termios
+    pid, fd = pty.fork()
+    if not pid:
+        os.chdir('/root')
+        os.execvpe('bash', ['bash', '-l'], {'HOME': '/root', 'USER': 'root', 'LOGNAME': 'root', 'SHELL': '/bin/bash', 'TERM': 'dumb', 'LANG': 'C.UTF-8', 'PAGER': 'cat', 'SYSTEMD_PAGER': 'cat',
+                                          'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'})
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 400, 0, 0))  # wide, so that a long command is not cut; the page breaks lines
+    while True:
+        for f in select.select([0, fd], [], [])[0]:
+            try:
+                b = os.read(f, 65536)
+            except OSError:  # the shell ended
+                b = b''
+            if not b:
+                return
+            os.write(1 if f == fd else fd, b)
+
+
+class Window(threading.Thread):
+    """Carries what is typed and said between VueDeck and a shell. This server also closes it by its own clock."""
+    here = threading.Lock()  # one at a time
+
+    def __init__(self, data):
+        super().__init__(daemon=True)
+        self.id = data.get('id') if isinstance(data, dict) else None
+        if not isinstance(self.id, str) or not ID.fullmatch(self.id):
+            raise ValueError('There is no such window.')
+        if not self.here.acquire(blocking=False):
+            raise ValueError('A command window is already open on this server.')
+        self.unit, self.typed = f'vuedeck-window-{self.id}', time.monotonic()
+        self.spoke = self.typed
+        try:
+            self.p = subprocess.Popen(['systemd-run', '--quiet', '--collect', '--pipe', '--wait', f'--unit={self.unit}', '-p', f'RuntimeMaxSec={WINDOW_S}', sys.executable, '-I', os.path.abspath(__file__), 'pty'],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except BaseException:
+            self.here.release()
+            raise
+        self.start()
+
+    def tell(self, what, body):
+        config = load()
+        return post(config['url'], f'/helper/shell/{what}', {'id': self.id, **body}, config['key'], timeout=40)
+
+    def listen(self):
+        """What the owner types. When VueDeck is silent, or this server takes the permission back, the window closes."""
+        fails = 0
+        while self.p.poll() is None:
+            try:
+                got = self.tell('in', {})
+                fails = 0
+                if got.get('close') or 'shell' not in load().get('allow', []):
+                    break
+                if got.get('text'):
+                    self.typed = time.monotonic()
+                    self.p.stdin.write(str(got['text']).encode())
+                    self.p.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                break
+            except Exception:
+                fails += 1
+                if fails > 5:
+                    break
+                time.sleep(1)
+        quietly(self.p.stdin.close)
+
+    def run(self):
+        print('a command window was opened from VueDeck', flush=True)
+        threading.Thread(target=self.listen, daemon=True).start()
+        words, out, why = codecs.getincrementaldecoder('utf8')('replace'), self.p.stdout.fileno(), 'The shell ended.'
+        try:
+            while True:
+                now = time.monotonic()
+                if now - max(self.typed, self.spoke) > IDLE_S or now - self.typed > ALONE_S:
+                    why = 'It was closed because nobody used it.'
+                    break
+                if not select.select([out], [], [], 5)[0]:
+                    continue
+                time.sleep(0.15)  # one request for what comes together
+                b = os.read(out, 65536)
+                if not b:
+                    break
+                self.spoke = time.monotonic()
+                if self.tell('out', {'text': words.decode(b)}).get('close'):
+                    break
+        except Exception as err:
+            why = f'The connection was lost: {type(err).__name__}.'
+        finally:
+            quietly(subprocess.run, ['systemctl', 'stop', f'{self.unit}.service'], timeout=100, stderr=subprocess.DEVNULL)  # with everything started in it
+            quietly(self.p.kill)
+            quietly(self.p.wait, 10)
+            self.here.release()
+            print('the command window was closed', flush=True)
+            quietly(self.tell, 'out', {'text': '', 'ended': why})
 
 
 # ---- Tasks ----
@@ -1133,6 +1795,9 @@ def do(task, allowed, publisher=None):
         raise PermissionError('This server does not allow that.')
     if NEEDS[action] == 'publish':
         return publisher.take(action, task.get('data'))
+    if action == 'shell':
+        Window(task.get('data'))
+        return ''
     if action == 'search' and name is None:
         pass  # in all of them
     elif not isinstance(name, str) or not NAME.fullmatch(name) or name not in (names() if action != 'search' else {x for pair in names().items() for x in pair}):
@@ -1179,6 +1844,7 @@ def tasks(publisher):
 
 def run():
     # VueDeck's own installer says when it replaced its web server, so that the apps behind it are away only for a moment.
+    os.umask(0o077)
     signal.signal(signal.SIGHUP, lambda *_: threading.Thread(target=wake.set).start())
     publisher = Publisher()
     threading.Thread(target=publisher.run, daemon=True).start()
@@ -1208,6 +1874,12 @@ def main(args):
     what = args[0] if args else ''
     if what == 'run':
         run()
+    elif what == 'pty':
+        pty_mode()
+    elif what == 'update':
+        with WEB.open(load()['url'] + '/helper/install.sh', timeout=30) as r:
+            script = r.read(200_000)
+        raise SystemExit(subprocess.run(['bash', '-s'], input=script).returncode)
     elif what == 'join' and len(args) == 3:
         url = clean_url(args[1])
         try:
@@ -1229,7 +1901,7 @@ def main(args):
         save({**load(), 'url': clean_url(args[1])})
         print('Changed.')
     else:
-        raise SystemExit('Use:\n  vuedeck-helper allow nothing          VueDeck only watches (the start)\n  vuedeck-helper allow errors logs restart publish\n                                        it may also receive errors, read logs, restart services and put apps online; name only what you want\n  vuedeck-helper url https://...        VueDeck moved to another address')
+        raise SystemExit('Use:\n  vuedeck-helper allow nothing          VueDeck only watches (the start)\n  vuedeck-helper allow errors logs restart publish\n                                        it may also receive errors, read logs, restart services and put apps online; name only what you want\n  vuedeck-helper allow errors logs restart publish shell\n                                        the same, and owners may open a command window, which is full control of this server\n  vuedeck-helper update                 takes the helper that belongs to the VueDeck it is connected to\n  vuedeck-helper url https://...        VueDeck moved to another address')
 
 
 if __name__ == '__main__':

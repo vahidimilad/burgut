@@ -1,7 +1,9 @@
 """What the helper refuses. Run on Linux: python3 helper/test_helper.py"""
+import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -32,9 +34,9 @@ class Refuses(unittest.TestCase):
         self.assertEqual(self.asked, [])
 
     def test_unknown_actions(self):
-        for action in ('shell', 'stop', '', None, ['logs'], {}):
+        for action in ('exec', 'stop', '', None, ['logs'], {}):
             with self.assertRaises(PermissionError):
-                helper.do({'action': action, 'service': 'web'}, ['logs', 'restart', 'shell'])
+                helper.do({'action': action, 'service': 'web'}, ['logs', 'restart', 'exec'])
         self.assertEqual(self.asked, [])
 
     def test_strange_names(self):
@@ -122,7 +124,7 @@ class Refuses(unittest.TestCase):
             helper.main(['allow', 'nothing'])
             self.assertEqual(helper.load()['allow'], [])
             with self.assertRaises(SystemExit):
-                helper.main(['allow', 'shell'])
+                helper.main(['allow', 'exec'])
 
     def test_reads_this_machine(self):
         m = helper.Machine().look()
@@ -385,6 +387,200 @@ class Publishes(unittest.TestCase):
         self.assertEqual(self.p.look()[0]['news']['state'], 'live')
         self.p.told()
         self.assertEqual((self.p.look()[0]['news'], self.p.look()[0]['release']), (None, 1))
+
+
+KEY_A, KEY_B = 'a' * 43, 'b' * 43
+COPY_WISH = {'app': 'shop', 'id': 'b12345678', 'key': KEY_A, 'away': False, 'drop': [], 'look': False}
+LINK = 'https://s3.example.com/mine/x/a.vdb?X-Amz-Signature=1'
+JOB_WISH = {'app': 'shop', 'id': 'r12345678', 'job': 'clean', 'command': ['ls'], 'minutes': 5, 'hide': []}
+
+
+class CaresFor(unittest.TestCase):
+    """Backups and jobs. Docker is only pretended; openssl is the real one."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.kept = {n: getattr(helper, n) for n in ('STATE', 'docker', 'of_app', 'jobs_of', 'folder_of', 'Into', 'load')}
+        helper.STATE, self.calls, self.filled, self.breaks = self.dir.name, [], {}, False
+        helper.of_app = lambda app: [{'Id': 'c1', 'State': 'running'}]
+        helper.jobs_of = lambda app: [{'Id': 'j1', 'State': 'running'}, {'Id': 'j2', 'State': 'exited'}]
+
+        def docker(method, path, **_):
+            self.calls.append(path)
+            return json.dumps({'Mounts': [{'Type': 'volume', 'Name': 'vd_shop_data', 'Destination': '/var/data'}, {'Type': 'volume', 'Name': 'of_another', 'Destination': '/x'}]}).encode()
+
+        def folder_of(cid, path):
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode='w') as t:
+                for name, kind, more in (('data', tarfile.DIRTYPE, {}), ('data/' + 'long' * 40, tarfile.REGTYPE, {'uid': 70, 'mode': 0o600}), ('data/same', tarfile.LNKTYPE, {'linkname': 'data/' + 'long' * 40}), ('data/link', tarfile.SYMTYPE, {'linkname': '../up'})):
+                    m = tarfile.TarInfo(name)
+                    m.type, m.size = kind, 5 if kind == tarfile.REGTYPE else 0
+                    for k, v in more.items():
+                        setattr(m, k, v)
+                    t.addfile(m, io.BytesIO(b'hello') if m.size else None)
+            b.seek(0)
+            with tarfile.open(fileobj=b, mode='r|') as src:
+                for m in src:
+                    yield src, m
+                    if self.breaks:
+                        raise OSError('the line broke')
+
+        outer = self
+
+        class Into:
+            def __init__(self, cid, path):
+                self.b = io.BytesIO()
+                self.tar, self.path = tarfile.open(fileobj=self.b, mode='w|', format=tarfile.PAX_FORMAT), path
+
+            def end(self):
+                self.tar.close()
+                self.b.seek(0)
+                with tarfile.open(fileobj=self.b) as t:
+                    outer.filled[self.path] = {m.name: (m.type, m.uid, m.linkname, m.size) for m in t}
+        helper.docker, helper.folder_of, helper.Into = docker, folder_of, Into
+
+    def tearDown(self):
+        for n, v in self.kept.items():
+            setattr(helper, n, v)
+        self.dir.cleanup()
+
+    def files(self):
+        return os.listdir(self.dir.name + '/backups/shop')
+
+    def test_strange_wishes(self):
+        for bad in (None, [], {}, {'app': '../x'}, {'id': 'a'}, {'id': '../../../x'}, {'key': KEY_A + '\n'}, {'key': ''}, {'drop': None}, {'drop': ['../../etc/passwd']}, {'drop': ['part']}, {'drop': [KEEP_NAME] * 201}, {'away': None}, {'away': {}}, {'away': 1}):
+            with self.assertRaises(ValueError, msg=bad):
+                helper.wanted_copy({**COPY_WISH, **bad} if isinstance(bad, dict) and bad else bad)
+        for bad in (None, {}, {'app': 'a b'}, {'job': '../x'}, {'id': 5}, {'command': []}, {'command': 'ls'}, {'command': ['a\0b']}, {'command': ['x' * 4001]}, {'minutes': 0}, {'minutes': 361}, {'minutes': True}, {'minutes': '5'}, {'hide': 'x'}):
+            with self.assertRaises(ValueError, msg=bad):
+                helper.wanted_job({**JOB_WISH, **bad} if bad else bad)
+        self.assertEqual(helper.wanted_copy({**COPY_WISH, 'more': 1}), COPY_WISH)
+        self.assertEqual(helper.wanted_job({**JOB_WISH, 'privileged': True}), JOB_WISH)
+
+    def test_there_and_back(self):
+        made = helper.pack('shop', KEY_A)
+        self.assertEqual(self.files(), [made['name']])
+        self.assertEqual((made['files'], made['size']), (4, 5))
+        self.assertEqual([c for c in self.calls if 'pause' in c], ['/containers/c1/pause', '/containers/j1/pause', '/containers/c1/unpause', '/containers/j1/unpause'])
+        path = helper.bring({'app': 'shop', 'key': KEY_A, 'away': False}, made['name'])
+        with open(path, 'rb') as f:
+            self.assertNotIn(b'hello', f.read())
+        helper.fill('new', {'data': '/var/data'}, path, KEY_A)
+        long = 'long' * 40
+        self.assertEqual(self.filled, {'/var/data': {'.': (tarfile.DIRTYPE, 0, '', 0), long: (tarfile.REGTYPE, 70, '', 5), 'same': (tarfile.LNKTYPE, 0, long, 0), 'link': (tarfile.SYMTYPE, 0, '../up', 0)}})
+
+    def test_damaged_or_another_key(self):
+        name = helper.pack('shop', KEY_A)['name']
+        with self.assertRaises(helper.Failed):
+            helper.bring({'app': 'shop', 'key': KEY_B, 'away': False}, name)
+        with self.assertRaises(helper.Failed):
+            helper.look_in(helper.copy_file('shop', name), KEY_B)
+        with open(helper.copy_file('shop', name), 'r+b') as f:
+            f.seek(40)
+            f.write(b'X')
+        with self.assertRaises(helper.Failed):
+            helper.bring({'app': 'shop', 'key': KEY_A, 'away': False}, name)
+
+    def test_a_broken_backup_leaves_nothing(self):
+        self.breaks = True
+        with self.assertRaises(helper.Failed):
+            helper.pack('shop', KEY_A)
+        self.assertEqual(self.files(), [])
+        self.assertIn('/containers/c1/unpause', self.calls)
+
+    def test_storage(self):
+        sent, asked, answers, says = [], [], [], {}
+
+        class Line:
+            def __init__(self, host, timeout):
+                self.host = host
+
+            def request(self, method, path, body, head):
+                sent.append((self.host, method, path, body.read() if body else None))
+
+            def getresponse(self):
+                status, text = answers.pop(0)
+                r = io.BytesIO(text)
+                r.status, r.getheader = status, lambda k: '"tag"'
+                return r
+
+            def close(self):
+                pass
+
+        def post(url, path, body, key, timeout):
+            asked.append((path, body['op'], body.get('n')))
+            return says.get(body['op'], {'ok': True})
+        real, helper.http.client.HTTPSConnection = helper.http.client.HTTPSConnection, Line
+        sleep, helper.time.sleep = helper.time.sleep, lambda s: None
+        helper.load, was, helper.post, helper.PART = lambda: {'url': 'https://deck', 'key': 'k'}, helper.post, post, 5
+        try:
+            f, storage = self.dir.name + '/x', helper.Away('shop')
+            helper.write(f, 'hello')
+            says['put'], answers[:] = {'url': LINK}, [(503, b''), (200, b'')]
+            storage.put('a.vdb', f)
+            self.assertEqual(sent, [('s3.example.com', 'PUT', '/mine/x/a.vdb?X-Amz-Signature=1', b'hello')] * 2)
+            self.assertEqual([a[1] for a in asked], ['put', 'end'])
+            for bad in ('http://s3.example.com/x', 'https://s3.example.com/a b', 'https://me@s3.example.com/x', 'file:///etc/passwd', None):
+                says['put'] = {'url': bad}
+                with self.assertRaisesRegex(helper.Failed, 'no link'):
+                    storage.put('a.vdb', f)
+            says['put'], answers[:] = {'url': LINK}, [(403, b'<Code>AccessDenied</Code>')]
+            with self.assertRaisesRegex(helper.Failed, '403 AccessDenied'):
+                storage.put('a.vdb', f)
+            # a large file goes in pieces, and those go away again when one does not arrive
+            helper.PART, says['parts'], says['part'] = 2, {'upload': 'u'}, {'url': LINK}
+            del sent[:], asked[:]
+            answers[:] = [(200, b'')] * 3
+            storage.put('a.vdb', f)
+            self.assertEqual([x[3] for x in sent], [b'he', b'll', b'o'])
+            self.assertEqual([a[1:] for a in asked], [('parts', None), ('part', 1), ('part', 2), ('part', 3), ('end', None)])
+            answers[:] = [(200, b''), (403, b'')]
+            with self.assertRaises(helper.Failed):
+                storage.put('a.vdb', f)
+            self.assertEqual(asked[-1][1], 'stop')
+            says['get'], answers[:] = {'url': LINK, 'bytes': 4}, [(200, b'hello')]
+            with self.assertRaisesRegex(helper.Failed, 'something else'):
+                storage.get('a.vdb', f)
+        finally:
+            helper.http.client.HTTPSConnection, helper.time.sleep, helper.post, helper.PART = real, sleep, was, 64_000_000
+
+    def test_files_larger_than_the_disk(self):
+        real, helper.os.statvfs = helper.os.statvfs, lambda p: type('Disk', (), {'f_blocks': 4, 'f_frsize': 1, 'f_bavail': 10 ** 12})
+        try:
+            with self.assertRaisesRegex(helper.Failed, 'larger than the whole disk'):
+                helper.pack('shop', KEY_A)
+        finally:
+            helper.os.statvfs = real
+        self.assertEqual(self.files(), [])
+
+    def test_a_long_list_of_results(self):
+        p = helper.Publisher()
+        for i in range(60):
+            p.end(f'r{i:08}', {'state': 'failed', 'text': '\U0001f600' * 2500})
+        seen = 0
+        while p.done:
+            some = p.results()
+            self.assertLess(len(json.dumps(some)), 200_000)
+            seen += len(some)
+            p.told()
+        self.assertEqual(seen, 60)
+
+    def test_permission_taken_back(self):
+        helper.load, ran = lambda: {'allow': ['shell']}, []
+        p = helper.Publisher()
+        p.care(lambda t: ran.append(1) or {}, {'id': 'b12345678'})
+        self.assertEqual((ran, p.results()[0]['state']), ([], 'failed'))
+        self.assertEqual(helper.Publisher().results()[0]['id'], 'b12345678')  # also after a restart
+
+    def test_window(self):
+        for bad in (None, {}, {'id': 5}, {'id': ''}, {'id': '-x1234567'}, {'id': 'w1234567 --scope'}):
+            with self.assertRaises(ValueError):
+                helper.Window(bad)
+        for allow in ([], ['logs', 'restart', 'errors', 'publish']):
+            with self.assertRaises(PermissionError):
+                helper.do({'action': 'shell', 'id': 'w12345678'}, allow)
+
+
+KEEP_NAME = '20261220T060000Z-' + 'a' * 32 + '.vdb'
 
 
 if __name__ == '__main__':

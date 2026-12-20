@@ -8,8 +8,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 [ $# = 2 ] || { echo "Use: sudo bash server/install.sh deck.example.com you@example.com"; exit 1; }
 install -d -m 700 /var/lib/vuedeck /var/lib/vuedeck/sites /var/lib/vuedeck/door
 if grep -q '^DECK_ADDRESS=' .env 2>/dev/null; then
-  docker compose up -d --build --wait
-  wake_helper
+  start_new || { echo "The new VueDeck did not start, and its old program is gone. Put the old folder back and run this again. Next time use: sudo vuedeck update new-folder"; exit 1; }
   echo "Updated. To change the address or to get in again, use the command: sudo vuedeck"; exit 0
 fi
 new="$(address "$1")"
@@ -27,4 +26,4 @@ chmod 755 vuedeck; ln -sf "$PWD/vuedeck" /usr/local/bin/vuedeck
 echo
 vuedeck owner "$2"
 [[ "$new" = https://* ]] || echo "First run this on your own computer and leave it open: ssh -L 8790:localhost:8790 ${SUDO_USER:-you}@this-server"
-echo "Keep a copy of $PWD/.env in your password manager: without its secret a backup cannot be read."
+echo "Later, set up backups in VueDeck under Settings. Until then, keep a copy of $PWD/.env in your password manager."

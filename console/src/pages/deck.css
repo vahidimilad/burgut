@@ -188,3 +188,11 @@ textarea.code { font: 13.5px/1.5 Consolas, "Roboto Mono", monospace; }
   .line { flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--line); } .line > input { flex-basis: 45%; }
   .rows > div.row { flex-wrap: wrap; } .rows > div.row .m { flex-basis: 60%; }
 }
+
+/* Backups, jobs and the command window */
+.ban .btn { margin: 6px 0 2px; }
+.card > .tall { margin: 0; border-top: 1px solid var(--line); max-height: 420px; }
+.row > .btns { gap: 8px; } .row > .btns .btn { min-height: 34px; padding: 5px 13px; }
+.log.screen { height: min(60vh, 560px); background: #14171c; color: #e8eaee; }
+.grow { margin-right: auto; flex: 1 1 260px; text-align: left; }
+input.code { font: 14px/1.5 Consolas, "Roboto Mono", monospace; }

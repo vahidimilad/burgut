@@ -34,7 +34,7 @@ test('connecting again makes the old key useless', async () => {
 
 test('a strange report is cleaned, not trusted', async () => {
   const { ask, s } = await ready();
-  await s.report({ helper: {}, allow: ['logs', 'shell'], busy: 99, memory: 'x', disk: null, docker: 'maybe', os: 'A\u0000\nB'.repeat(99), cores: -4, services: [null, 5, service('../etc'), service('ok', { state: 7, memory: 'a' }), service('a b')] });
+  await s.report({ helper: {}, allow: ['logs', 'exec'], busy: 99, memory: 'x', disk: null, docker: 'maybe', os: 'A\u0000\nB'.repeat(99), cores: -4, services: [null, 5, service('../etc'), service('ok', { state: 7, memory: 'a' }), service('a b')] });
   const { report } = (await ask('server', { id: s.id })).body;
   assert.deepEqual(report.allow, ['logs']);
   assert.equal(report.busy, 1);

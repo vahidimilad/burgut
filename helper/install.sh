@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
 # Connects this server to VueDeck at {{ORIGIN}}. Safe to run again.
-# It starts with watching only. Run again it updates the helper. Remove it with: sudo systemctl disable --now vuedeck-helper
+# It starts with watching only. Without a code it updates the helper of a server that is connected. Remove it with: sudo systemctl disable --now vuedeck-helper
 set -euo pipefail
 main() {
   local from='{{ORIGIN}}' code="${1:-}" lib=/usr/local/lib/vuedeck
   [ "$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }
-  [ -n "$code" ] || { echo "The code is missing. Copy the whole command from VueDeck."; exit 1; }
+  [ -n "$code" ] || [ -s /etc/vuedeck/helper.json ] || { echo "The code is missing. Copy the whole command from VueDeck."; exit 1; }
   command -v systemctl > /dev/null || { echo "This needs a Linux server with systemd."; exit 1; }
   command -v python3 > /dev/null || { echo "Python 3 is missing. On Ubuntu or Debian: sudo apt-get install -y python3"; exit 1; }
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "This needs Python 3.9 or newer."; exit 1; }
   install -d -m 755 "$lib"
   curl -fsS "$from/helper/helper.py" -o "$lib/helper.py.new"
   python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf8").read())' "$lib/helper.py.new"
+  [ ! -e "$lib/helper.py" ] || cp -p "$lib/helper.py" "$lib/helper.py.before"
   mv "$lib/helper.py.new" "$lib/helper.py"
   chmod 644 "$lib/helper.py"
   printf '#!/bin/sh\nexec /usr/bin/env python3 -I %s/helper.py "$@"\n' "$lib" > /usr/local/bin/vuedeck-helper
   chmod 755 /usr/local/bin/vuedeck-helper
-  vuedeck-helper join "$from" "$code"
+  [ -z "$code" ] || vuedeck-helper join "$from" "$code"
   cat > "$lib/guard.sh" << 'GUARD'
 #!/bin/sh
 # Published apps may use the internet and the apps of their own group. They may not reach programs of this server itself,
@@ -65,6 +66,13 @@ CONF
   systemctl daemon-reload
   systemctl enable -q vuedeck-helper
   systemctl restart vuedeck-helper
+  sleep 4
+  if ! systemctl is-active -q vuedeck-helper && [ -e "$lib/helper.py.before" ]; then
+    mv "$lib/helper.py.before" "$lib/helper.py"; systemctl restart vuedeck-helper
+    echo "The new helper did not start, so the one before is back. See: journalctl -u vuedeck-helper"; exit 1
+  fi
+  rm -f "$lib/helper.py.before"
+  [ -n "$code" ] || { echo "The helper is up to date."; exit 0; }
   echo "Ready. This server appears in VueDeck within a minute."
   echo "VueDeck may do here what you allowed, and at first only watch. To let it also find errors, read logs, restart services and put apps online:"
   echo "  sudo vuedeck-helper allow errors logs restart publish"

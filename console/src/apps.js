@@ -9,7 +9,7 @@ import { random } from './crypto.js';
 import { rangeOf, slots, tidyHistory } from './history.js';
 import { cleanSpec, isAlias, isName, readCompose, showSpec, taskOf, Wrong } from './spec.js';
 
-const MINUTE = 60_000, MOST = 200, KEEP = 10, LOST_MS = 30 * MINUTE;
+const MINUTE = 60_000, MOST = 200, KEEP = 10, LOST_MS = 30 * MINUTE, LONG_MS = 6 * 60 * MINUTE; // a restore can take long
 const WORKING = ['waiting', 'pulling', 'starting', 'checking'];
 const WORKS = `('${WORKING.join("','")}')`;
 /** The upper end of each group of answer times, in seconds. The last one has none. */
@@ -89,7 +89,7 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
     return out;
   }
   /** Every minute: releases no server spoke about any more. */
-  const look = () => { for (const r of store.all(`SELECT app, n FROM releases WHERE state IN ${WORKS} AND at < ?`, now() - LOST_MS)) fail(r.app, r.n, 'The server said nothing more about it.'); };
+  const look = () => { for (const r of store.all(`SELECT app, n FROM releases WHERE state IN ${WORKS} AND at < iif(files IS NULL, ?, ?)`, now() - LOST_MS, now() - LONG_MS)) fail(r.app, r.n, 'The server said nothing more about it.'); };
 
   // ---- For the page ----
 
@@ -102,7 +102,7 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
     };
   }
   const all = () => store.all('SELECT * FROM apps ORDER BY name').map(card);
-  const steps = (id) => store.all('SELECT r.n, r.state, r.text, r.at, r.done_at AS doneAt, r.back, r.spec, r.app FROM releases r WHERE r.app = ? ORDER BY r.n DESC', id).map(({ spec, app, ...r }) => ({ ...r, text: keys.open(r.text, `why:${app}:${r.n}`), image: specOf({ app, n: r.n, spec }).image }));
+  const steps = (id) => store.all('SELECT r.n, r.state, r.text, r.at, r.done_at AS doneAt, r.back, r.files, r.spec, r.app FROM releases r WHERE r.app = ? ORDER BY r.n DESC', id).map(({ spec, app, ...r }) => ({ ...r, text: keys.open(r.text, `why:${app}:${r.n}`), image: specOf({ app, n: r.n, spec }).image }));
   function one({ id }, s) {
     const app = find(id);
     if (!app) return no(404, 'gone');
@@ -138,15 +138,19 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
   const WHY = {
     silent: 'The server is silent.', not_allowed: 'The server does not allow publishing. Run on it: sudo vuedeck-helper allow errors logs restart publish', wait: 'The server has too much to do.', slow: 'The server did not answer in time.',
   };
-  async function start(app, spec, s, digest = '', back = null) {
+  /** `restore` is the backup to put back, `files` when it was made, `undo` for when the server does not take it. */
+  async function start(app, spec, s, digest = '', back = null, { restore = null, files = null, undo } = {}) {
     const n = store.together(() => {
       const next = (lastOf(app.id)?.n ?? 0) + 1;
-      store.run("INSERT INTO releases (app, n, spec, digest, state, text, back, at) VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?)", app.id, next, keys.seal(JSON.stringify(spec), `app:${app.id}:${next}`), digest, sealText(app.id, next, ''), back, now());
+      store.run("INSERT INTO releases (app, n, spec, digest, state, text, back, files, at) VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?)", app.id, next, keys.seal(JSON.stringify(spec), `app:${app.id}:${next}`), digest, sealText(app.id, next, ''), back, files, now());
       return next;
     });
-    note(s.staff, back ? `went back to release ${back} of ${app.name}` : `put release ${n} of ${app.name} online`, app.id);
-    const r = await ask(app.server, 'deploy', taskOf(app, n, spec, digest));
-    if (r.error) fail(app.id, n, WHY[r.error] ?? r.text ?? 'The server could not do it.');
+    note(s.staff, restore ? `put back the files of ${app.name} from a backup` : back ? `went back to release ${back} of ${app.name}` : `put release ${n} of ${app.name} online`, app.id);
+    const r = await ask(app.server, 'deploy', taskOf(app, n, spec, digest, restore));
+    if (r.error) {
+      fail(app.id, n, WHY[r.error] ?? r.text ?? 'The server could not do it.');
+      undo?.();
+    }
     return ok({ id: app.id, n });
   }
   /** A new app or a change of one. Both make a release. */
@@ -213,6 +217,11 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
 
   return {
     receive, problems, look, all,
+    /** For backups and jobs. */
+    care: {
+      find, busy, live: (app) => (app.live === null ? null : specOf(releaseOf(app.id, app.live))),
+      start: (app, spec, s, restore, files, undo) => start(app, spec, s, releaseOf(app.id, app.live).digest, null, { restore, files, undo }),
+    },
     tidy: () => tidyHistory(store, 'visits', now()),
     routes: {
       apps: { who: 'all', run: () => ok({ apps: all() }) },

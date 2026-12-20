@@ -3,7 +3,7 @@
 One page for your own servers: how busy they are, what runs on them, their logs, and an email when something breaks.
 It runs on one small server, on any domain you own, and needs nothing from a cloud company.
 
-Not released yet. This version watches servers and websites and puts apps online. Backups and timed jobs come next.
+Not released yet. This version watches servers and websites, puts apps online, backs them up and runs timed jobs.
 
 ## Install
 
@@ -29,9 +29,10 @@ No domain yet? Use `localhost` in place of the address. VueDeck is then reachabl
   - `restart`: owners can restart a service.
   - `publish`: owners can put apps online here. This lets VueDeck run any Docker image on the server, so allow it only where that is wanted.
 - **Apps** puts a Docker image online, or every service of a Compose file. See below.
+  - `shell`: owners can open a command window. This is full control of the server, see below.
 - **Websites** asks each address every minute whether it answers.
-- **Settings** takes the mail server that sends the alerts.
-- `sudo vuedeck` on VueDeck's own server moves it to another address, or lets an owner back in who lost every passkey.
+- **Settings** takes the mail server that sends the alerts, and the storage for backups.
+- `sudo vuedeck` on VueDeck's own server shows its commands: let an owner back in who lost every passkey, move to another address, update, back up and restore.
 
 ## Put an app online
 
@@ -48,6 +49,50 @@ Build the image on your computer or on GitHub and push it to a registry. VueDeck
 - **Rare status codes** of an app, such as 499 or 299, reach visitors as the plain one of their kind (400, 200).
 - **Numbers:** visits, failed answers and time to answer for each app, and processor, memory, network and restarts for each service, for 30 days. Visits are counted, not recorded: no visitor addresses or pages.
 - **Emails** when an app is offline, some copies do not work, more than 5% of the answers fail, or something runs out of memory.
+
+## Backups
+
+An app that keeps folders has a **Backups** card on its page. Choose when, and how many to keep.
+
+- **The app stands still while its files are read**, so a database is saved as it was at one moment. Reading 1 GB takes some seconds to a minute. Visitors wait.
+- **Each backup is encrypted on the server** and read back before it counts as good.
+- **Add a storage in Settings.** Without one the backups are on the same disk as the app and are lost with it. Any storage that speaks S3 works. Once a week a copy is fetched back from there and read to its end.
+- **A server never gets the login of the storage.** VueDeck gives it a link for each file, so a server in the wrong hands cannot read the backups of others or delete its own from the storage.
+- **Save the backup key** somewhere other than your servers. Settings shows it to an owner. Nobody can open a backup without it.
+- **Put back** makes a new release with the files of that backup. What is there now is backed up first. If the app does not start with the old files, everything stays as it was. Files changed after the backup are lost, apart from in that last backup.
+- If you remove an app but keep its files, they are there again when you add it under the same name on the same server.
+- VueDeck stops a backup when less than 500 MB of disk is left, and emails you when a backup fails.
+
+To open a backup without VueDeck, put the backup key in `key.txt`. Each app has a key of its own that comes from it. The first line makes it. `FOLDER` is the folder in the storage without `vuedeck/`, such as `hLSOkdP0Rg/shop`. A backup of VueDeck itself needs no first line; use `key.txt`.
+
+```
+printf 'vuedeck app FOLDER' | openssl dgst -sha256 -hmac "$(cat key.txt)" -binary | base64 | tr '+/' '-_' | tr -d '=' > app.txt
+openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 -md sha256 -pass file:app.txt -in FILE.vdb | tar -xz
+```
+
+## Timed jobs
+
+A job runs a command in a container of its own, with the image, settings, folders and limits of its app. It can run every few minutes, hour, day, week or month, for up to 6 hours. Its last 20 runs are kept, with the last lines they wrote. Secret settings are hidden in those lines. You get an email when a job fails. A job never runs twice at the same time.
+
+A job counts as failed when its command ends with a code other than 0. In `a | b` only the code of `b` counts, so write the steps apart when `a` matters.
+
+## Command window
+
+Off until you allow it on the server itself: `sudo vuedeck-helper allow errors logs restart publish shell`. An owner can then open a window on the server's page and give commands as root.
+
+Every window asks for a passkey, is written in the action log and is emailed to all owners. It closes after 10 minutes without use, and after 4 hours at most. What you type is not kept. It is for commands that print text; programs that fill the screen, such as nano or top, do not work.
+
+Whoever gets into VueDeck as an owner also gets that server. Leave it off where you do not need it.
+
+## Care for VueDeck itself
+
+| On VueDeck's server | What it does |
+|---|---|
+| `sudo vuedeck update new-folder` | Takes a newer version from a folder or `.tar.gz`. It copies the data first. If the new version does not start, the old one comes back with its data. |
+| `sudo vuedeck backup new-folder` | Writes one encrypted file with everything VueDeck knows. With a storage in Settings this also happens every day. |
+| `sudo vuedeck restore file.vdb` | Puts such a file back, also on a new server. It asks for the backup key. Use the same address, because passkeys belong to it. People are also as they were then, so look at the Team page after it. |
+
+After an update, run `sudo vuedeck-helper update` on each server you watch.
 
 ## How it is built
 

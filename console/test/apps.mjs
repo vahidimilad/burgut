@@ -34,7 +34,7 @@ test('an app goes online: the task has everything, the page never gets the secre
   const { r, task } = await put();
   assert.equal(r.status, 200);
   assert.equal(task.action, 'deploy');
-  assert.deepEqual(task.data, { app: 'shop', group: 'shop', alias: 'shop', release: 1, image: 'ghcr.io/me/shop:1', digest: null, copies: 2, port: 8080, memory: 256, cpu: 0.5, check: '/health', domains: ['shop.example.com'],
+  assert.deepEqual(task.data, { restore: null, app: 'shop', group: 'shop', alias: 'shop', release: 1, image: 'ghcr.io/me/shop:1', digest: null, copies: 2, port: 8080, memory: 256, cpu: 0.5, check: '/health', domains: ['shop.example.com'],
     env: [['MODE', 'live', false], ['KEY', 'very-secret', true]], volumes: [], command: [], login: null });
   assert.equal((await ask('app', { id: r.body.id })).body.live, null);
   await live(1);

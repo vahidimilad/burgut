@@ -1,4 +1,5 @@
 /** The database of VueDeck. Emails and settings are sealed; session, invitation and server keys are kept only as hashes. */
+import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const SCHEMA = `
@@ -142,6 +143,53 @@ CREATE TABLE IF NOT EXISTS visits (    -- only how many, how they ended and how 
   PRIMARY KEY (app, step, at)
 ) STRICT, WITHOUT ROWID;
 
+-- Backups of the folders an app keeps. The files are on its server and, when there is one, in the storage.
+CREATE TABLE IF NOT EXISTS backup_plans (
+  app TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+  at TEXT NOT NULL,                   -- when it repeats, as JSON
+  keep INTEGER NOT NULL,
+  next_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS backups (
+  id TEXT PRIMARY KEY,
+  app TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL,
+  done_at INTEGER,
+  state TEXT NOT NULL CHECK (state IN ('running', 'good', 'failed')),
+  why TEXT NOT NULL CHECK (why IN ('timer', 'hand', 'restore')), -- restore: made right before one
+  name TEXT,                          -- of the file
+  bytes INTEGER, files INTEGER, size INTEGER, -- of the file; what is in it
+  still REAL,                         -- seconds the app stood still
+  away INTEGER NOT NULL DEFAULT 0,    -- it is in the storage too
+  looked INTEGER NOT NULL DEFAULT 0,  -- and was fetched from there and read to its end
+  text BLOB NOT NULL                  -- sealed
+) STRICT;
+CREATE INDEX IF NOT EXISTS backups_app ON backups (app, at);
+CREATE TABLE IF NOT EXISTS storage_drops ( -- old backups that still have to leave the storage
+  folder TEXT NOT NULL, name TEXT NOT NULL,
+  PRIMARY KEY (folder, name)
+) STRICT;
+CREATE TABLE IF NOT EXISTS jobs (      -- commands on a timer
+  id TEXT PRIMARY KEY,
+  app TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  spec BLOB NOT NULL,                 -- sealed: the command can hold a secret
+  at TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  next_at INTEGER NOT NULL,
+  UNIQUE (app, name)
+) STRICT;
+CREATE TABLE IF NOT EXISTS job_runs (
+  id TEXT PRIMARY KEY,
+  job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL,
+  done_at INTEGER,
+  state TEXT NOT NULL CHECK (state IN ('running', 'good', 'failed')),
+  why TEXT NOT NULL CHECK (why IN ('timer', 'hand')),
+  text BLOB NOT NULL                  -- sealed: the end of what it said
+) STRICT;
+CREATE INDEX IF NOT EXISTS job_runs_job ON job_runs (job, at);
+
 CREATE TABLE IF NOT EXISTS sites (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -175,6 +223,10 @@ export function openStore(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  // Columns that came after the first version of a table.
+  for (const [table, column, kind] of [['releases', 'files', 'INTEGER']]) { // when the backup was made that a release put back
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${kind}`);
+  }
   const ready = new Map();
   const q = (sql) => ready.get(sql) ?? ready.set(sql, db.prepare(sql)).get(sql);
   return {
@@ -193,6 +245,8 @@ export function openStore(file) {
         throw err;
       }
     },
+    /** A whole copy in a new file, also while others write. */
+    copy: (to) => { rmSync(to, { force: true }); db.prepare('VACUUM INTO ?').run(to); },
     close: () => db.close(),
   };
 }

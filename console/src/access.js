@@ -64,7 +64,8 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
 
   const askNewPasskey = (use, staffId, email) => generateRegistrationOptions({
     rpName: 'VueDeck', rpID, userName: email, userID: new Uint8Array(Buffer.from(staffId)), challenge: nonces.make(use), attestationType: 'none',
-    excludeCredentials: store.all('SELECT id FROM passkeys WHERE staff = ?', staffId),
+    // An invitation takes the place of all old passkeys, so the same device may make a new one.
+    excludeCredentials: use.startsWith('invite') ? [] : store.all('SELECT id FROM passkeys WHERE staff = ?', staffId),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
   async function readNewPasskey(use, response) {
@@ -267,7 +268,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     if (Object.hasOwn(OPEN, path)) return allow(`open ${net}`, 30, 10 * MINUTE) ? OPEN[path](body) : no(429, 'wait');
     if (!Object.hasOwn(ROUTES, path)) return no(404, 'not_found');
     const route = ROUTES[path];
-    const s = session(cookies, body.quiet === true);
+    const s = session(cookies, body.quiet === true || route.quiet === true);
     if (!s) return no(401, 'signed_out');
     if (s.limited && route.who !== 'limited') return no(403, 'add_passkey');
     if (route.who === 'owner' && s.role !== 'owner') return no(403, 'role');
@@ -286,5 +287,5 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
   const known = (path) => Object.hasOwn(OPEN, path) || Object.hasOwn(ROUTES, path);
   /** Without counting as someone being there. */
   const isOwner = (cookies) => session(cookies, true)?.role === 'owner';
-  return { handle, tidy, known, isOwner, owners, note, logged };
+  return { handle, tidy, known, isOwner, owners, note, logged, askPasskey, provePasskey, myEmail };
 }

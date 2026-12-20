@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { dirname } from 'node:path';
 
 import { readAddress } from './address.js';
 import { createApp } from './app.js';
@@ -15,8 +16,8 @@ try {
   console.error(err.message);
   process.exit(1);
 }
-const store = openStore(env.DATABASE ?? '/data/deck.db');
-const { handle, room, look, tidy, known } = createApp({ store, keys, origin });
+const file = env.DATABASE ?? '/data/deck.db', store = openStore(file); // what is written for a moment goes next to it
+const { handle, room, look, tidy, known } = createApp({ store, keys, origin, work: dirname(file), secret: env.DECK_SECRET });
 const pages = loadPages(origin);
 
 const ALL_AT_ONCE = 48_000_000; // bytes of unfinished requests; above it new ones are turned away before memory runs out

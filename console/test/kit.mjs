@@ -33,7 +33,7 @@ export function createPasskey({ origin = ORIGIN, verified = true } = {}) {
   };
 }
 
-export async function make({ resolve } = {}) {
+export async function make({ resolve, askStorage } = {}) {
   const clock = { t: Date.parse('2026-12-21T15:00:00Z') };
   const now = () => clock.t;
   const keys = createKeys(randomBytes(32).toString('base64'));
@@ -49,7 +49,7 @@ export async function make({ resolve } = {}) {
     if (web.fails) throw Object.assign(new TypeError('fetch failed'), { cause: { code: web.fails } });
     return { status: web.status, body: null };
   };
-  const app = createApp({ store, keys, origin: ORIGIN, now, makeTransport, fetchImpl, resolve });
+  const app = createApp({ store, keys, origin: ORIGIN, now, makeTransport, fetchImpl, resolve, askStorage });
   /** A browser with its own cookie. */
   const browser = (ip = '2.2.2.2') => {
     let cookies = '';

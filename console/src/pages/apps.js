@@ -1,5 +1,6 @@
 /** The Apps pages: what is online, how it does, and putting something online. */
 import { api, graphs, heading, logsOf, owner, percent, post, redraw, restart, run, serviceCharts, servicePill, step } from './deck.js';
+import { careOf } from './care.js';
 import { ago, at, banner, button, card, empty, field, h, lines, many, meter, number, open, pill, ram, say, sure, table, tile } from './kit.js';
 
 const STEPS = { waiting: 'Waiting for the server', pulling: 'Getting the image', starting: 'Starting', checking: 'Checking that it works' };
@@ -142,7 +143,7 @@ async function appPage(id) {
   const remove = step(async () => {
     const data = h('input', { type: 'checkbox' }), error = h('p', { class: 'error', role: 'alert' }), folders = a.spec.volumes.length > 0;
     const done = await open(`Remove ${a.name}?`, (close) => [
-      h('p', { class: 'mut' }, 'It goes offline and its releases and graphs are deleted.'), folders ? h('label', { class: 'tick' }, data, 'Also delete the files in its kept folders. Nobody can bring them back.') : null, error,
+      h('p', { class: 'mut' }, 'It goes offline and its releases and graphs are deleted.'), folders ? h('label', { class: 'tick' }, data, 'Also delete the files in its kept folders and its backups on this server. Copies in your storage stay there.') : null, error,
       h('div', { class: 'btns' }, button('Cancel', () => close(null)), a.silent || !a.may.includes('publish') ? button('Only take it off this list', step(async () => { await api('apps/remove', { id, here: true }); close(true); }, error), 'bad') : button('Remove', step(async () => { await api('apps/remove', { id, data: data.checked }); close(true); }, error), 'fill bad')),
     ].filter(Boolean));
     if (done) location.hash = 'apps';
@@ -163,7 +164,7 @@ async function appPage(id) {
       a.running.length ? card('Copies', h('div', { class: 'rows' }, a.running.map((c) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, h('a', { href: `#servers/${a.server}/${encodeURIComponent(c.name)}` }, c.name)), h('div', { class: 'd' }, c.state === 'running' ? `Processor ${percent(c.busy)} · ${ram(c.memory)} · for ${ago(c.since)}${c.restarts ? ` · ${many(c.restarts, 'restart')}` : ''}` : `for ${ago(c.since)}`)), servicePill(c),
         may('logs') ? button('Log', step(() => logsOf(a.server, c.name))) : null, may('restart') ? button(c.state === 'exited' ? 'Start' : 'Restart', step(() => restart(a.server, c.name, c.state === 'exited'))) : null)))) : null,
     ].filter(Boolean));
-    list.replaceChildren(card('Releases', table(['Release', 'State', 'When', ''], a.releases.map((r) => h('tr', {}, h('td', {}, h('div', { class: 't' }, `${r.n}${r.back ? `, the same as ${r.back}` : ''}`), h('div', { class: 'd' }, r.image)),
+    list.replaceChildren(card('Releases', table(['Release', 'State', 'When', ''], a.releases.map((r) => h('tr', {}, h('td', {}, h('div', { class: 't' }, `${r.n}${r.back ? `, the same as ${r.back}` : r.files ? `, files of ${at(r.files)}` : ''}`), h('div', { class: 'd' }, r.image)),
       h('td', {}, r.state === 'live' ? pill('Runs now', 'grn', 'ok') : r.state === 'failed' ? pill('Did not work', 'red', 'bad') : r.state === 'old' ? pill('Earlier') : pill(STEPS[r.state], 'blu')), h('td', {}, at(r.at)),
       h('td', { class: 'acts' }, r.state === 'old' && may('publish') && !busy ? button('Go back to this', goBack(r)) : r.state === 'failed' && r.text && r !== last ? button('Why', step(() => open(`Release ${r.n}`, (close) => [h('pre', { class: 'log' }, r.text), h('div', { class: 'btns' }, button('Close', () => close(), 'fill'))], 'wide'))) : null))))));
   };
@@ -194,15 +195,16 @@ async function appPage(id) {
     ] : []), ...serviceCharts(x, a.running.reduce((n, c) => n + c.limit, 0))];
   });
   await g.start();
+  const care = await careOf({ id, name: a.name, busy: () => working(a) }, () => may('publish') && a.live !== null, redraw);
 
   return {
     body: [back('#apps', 'Apps'), head,
       h('div', { class: 'stack' },
         owner() ? h('div', { class: 'btns' }, may('publish') ? [h('a', { class: 'btn fill', href: `#apps/${id}/change` }, 'Change'), button('Update to the newest image', act('apps/update', {}))] : null, button('Remove', remove, 'bad')) : null,
         owner() && !a.silent && !a.may.includes('publish') ? banner('This server no longer lets VueDeck change apps', `Run on it: ${ALLOW}`, 'blu', 'info') : null,
-        top, places, list, g.parts, h('p', { class: 'mut small' }, 'Visits are only counted. Nobody writes down who came or what they opened.'),
+        top, places, care.part, list, g.parts, h('p', { class: 'mut small' }, 'Visits are only counted. Nobody writes down who came or what they opened.'),
         a.near.length ? h('p', { class: 'mut small' }, `It can reach ${a.near.map((n) => `${n.name} as “${n.alias}”`).join(', ')}, and they reach it as “${a.alias}”.`) : null)],
-    again: async () => { a = { ...a, ...(await post('app', { id, quiet: true })) }; draw(); await g.again(); },
-    soon: () => working(a),
+    again: async () => { a = { ...a, ...(await post('app', { id, quiet: true })) }; draw(); await care.again(); await g.again(); },
+    soon: () => working(a) || care.busy(),
   };
 }

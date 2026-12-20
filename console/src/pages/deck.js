@@ -1,5 +1,7 @@
 import { appsPage, appRow } from './apps.js';
+import { storageCard } from './care.js';
 import { $, ago, at, banner, button, card, empty, field, h, icon, lines, many, meter, number, open, pill, ram, say, size, sure, table, tile, time } from './kit.js';
+import { commandWindow } from './shell.js';
 
 const WORDS = {
   offline: 'No connection. Try again.', passkey: 'That passkey did not work. Try again.', cancelled: 'No passkey was used.', recovery: 'That recovery code is not right, or it was used before.',
@@ -8,6 +10,9 @@ const WORDS = {
   limit: 'Use whole numbers from 10 to 99.', search: 'Use at most 200 characters and 7 days.',
   name: 'Give it a name.', url: 'Check the address. It looks like https://example.com', most: 'That is the most VueDeck can watch.',
   silent: 'The server is silent, so it cannot do this now.', not_allowed: 'This server only allows watching. See “What VueDeck may do” on this page.', slow: 'The server did not answer in time. Look at the page again in a minute.', failed: 'The server could not do it.', busy: 'A release of this app is on its way. Wait until it is done.', body: 'This is too much at once.',
+  care_busy: 'This is already running.',
+  storage_url: 'Check the address. It looks like https://s3.example.com', storage_bucket: 'Check the name of the bucket.', storage_region: 'Check the region. It looks like ca-central-1.', storage_secret: 'Type both keys.', storage_test: 'VueDeck could not write a file there and read it back, so nothing was saved.',
+  shell_off: 'This server does not allow a command window.', shell_busy: 'A command window is already open on this server.', shell_long: 'This is too long.',
   mail_host: 'Check the mail server’s name.', mail_port: 'Check the port. Usually it is 465 or 587.', mail_from: 'Check the sender’s address.', mail_password: 'Type the password.', mail_test: 'The test email could not be sent, so nothing was saved. Check the name, port, user and password.',
 };
 export const words = (error) => WORDS[error] ?? 'Something went wrong. Try again.';
@@ -39,7 +44,7 @@ export async function api(path, body) {
     throw err;
   }
 }
-const usePasskey = (options) => navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) }).then((c) => c.toJSON(), () => { throw new Refused('cancelled'); });
+export const usePasskey = (options) => navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) }).then((c) => c.toJSON(), () => { throw new Refused('cancelled'); });
 const newPasskey = (options) => navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) }).then((c) => c.toJSON(), () => { throw new Refused('cancelled'); });
 const thisDevice = () => navigator.userAgentData?.platform || (/iPhone|iPad|Mac|Android|Linux|Windows/.exec(navigator.userAgent)?.[0] ?? 'Passkey');
 
@@ -162,7 +167,7 @@ async function begin() {
   if (location.hash.startsWith('#invite=')) history.replaceState(null, '', '/'); // the link must not stay in the history
   if (token) return invitePage(token);
   try {
-    me = await post('me');
+    me = { ...(await post('me')), ...(await post('about').catch(() => ({}))) };
   } catch {
     return signInPage();
   }
@@ -226,7 +231,7 @@ const siteRow = (s) => h('a', { class: 'row', href: `#sites/${s.id}` },
 async function overviewPage() {
   const draw = (o) => {
     const name = (id) => [...o.servers, ...o.sites].find((x) => x.id === id)?.name ?? '';
-    const where = (id) => (o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
+    const where = (id) => (id === 'vuedeck' ? (owner() ? '#settings' : '#overview') : o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
     return [
       o.problems.length ? o.problems.map((p) => h('a', { class: 'plain', href: where(p.about) }, banner(p.text.startsWith(name(p.about)) ? p.text : `${name(p.about)}: ${p.text}`, `Since ${at(p.since)}`)))
         : o.servers.length + o.sites.length ? banner('Everything is running', null, 'blu', 'ok') : null,
@@ -339,6 +344,7 @@ async function serverPage(id) {
       now.list.map((p) => banner(p.text, `Since ${at(p.since)}`)),
       !now.joined ? banner('Not connected yet', owner() ? 'Use “Connect again” below for a new command.' : 'An owner has to run a command on it.', 'blu', 'info') : null,
       now.joined && !r ? banner('Waiting for the first report', 'It comes within a minute.', 'blu', 'info') : null,
+      r && owner() && me.helper && r.helper !== me.helper ? banner('The helper on this server is another version', h('span', {}, `It is ${r.helper}; this VueDeck has ${me.helper}. Run there: `, h('b', {}, 'sudo vuedeck-helper update')), 'blu', 'info') : null,
       r ? h('div', { class: 'tiles' },
         tile('Processor', percent(r.busy), many(r.cores, 'core'), meter(r.busy, now.limits.busy / 100)),
         tile('Memory', percent(share(r.memory)), `${ram(r.memory.used)} of ${ram(r.memory.total)}`, meter(share(r.memory), now.limits.memory / 100)),
@@ -362,14 +368,15 @@ async function serverPage(id) {
       h('div', { class: 'stack' }, top, s.report ? g.parts : null,
         owner() ? h('div', { class: 'cols' },
           s.report ? card('What VueDeck may do', h('div', { class: 'pad stack' },
-            h('p', {}, allowed.length ? `Watch, and: ${allowed.map((a) => ({ logs: 'read and search logs', restart: 'restart services', errors: 'receive errors from the logs', publish: 'put apps online' })[a]).join(', ')}.` : 'Only watch.'),
+            h('p', {}, allowed.length ? `Watch, and: ${allowed.map((a) => ({ logs: 'read and search logs', restart: 'restart services', errors: 'receive errors from the logs', publish: 'put apps online and take care of them', shell: 'open a command window' })[a]).join(', ')}.` : 'Only watch.'),
             h('p', { class: 'mut small' }, 'Only the server itself can change this, so nobody who gets into VueDeck can. Run this there, and name only what you want:'),
             h('p', { class: 'link' }, 'sudo vuedeck-helper allow errors logs restart publish'),
+            h('p', { class: 'mut small' }, 'Add the word “shell” only if owners should be able to open a command window, which is full control of this server.'),
             h('p', { class: 'mut small' }, 'To go back to only watching: sudo vuedeck-helper allow nothing. When “errors” is taken away, VueDeck deletes the errors it has from this server.'))) : null,
           card(['Alarm limits', button('Change', step(limits))], h('div', { class: 'pad stack' }, h('p', {}, `Email at ${s.limits.disk}% disk, ${s.limits.memory}% memory or ${s.limits.busy}% processor.`),
             h('p', { class: 'mut small' }, 'Only when it lasts: 2 minutes for the disk, 10 for memory, 15 for the processor.'))),
           card('This server', h('div', { class: 'pad stack' }, s.report ? h('p', { class: 'mut small' }, `Linux ${s.report.kernel}, helper ${s.report.helper}, last seen ${at(s.seenAt)}`) : null,
-            h('div', { class: 'btns' }, button('Rename', step(rename)), button('Connect again', step(again)), button('Remove', step(remove), 'bad'))))) : null),
+            h('div', { class: 'btns' }, allowed.includes('shell') ? button('Command window', step(() => commandWindow(id, s.name))) : null, button('Rename', step(rename)), button('Connect again', step(again)), button('Remove', step(remove), 'bad'))))) : null),
     ],
     again: async () => {
       const now = await post('server', { id, quiet: true });
@@ -497,7 +504,7 @@ async function sitePage(id) {
 // ---- Settings ----
 
 async function settingsPage() {
-  const m = await api('mail');
+  const [m, storage] = await Promise.all([api('mail'), storageCard(redraw)]);
   const error = h('p', { class: 'error', role: 'alert' });
   const host = h('input', { value: m.host ?? '', placeholder: 'smtp.example.com', autocomplete: 'off' }), port = h('input', { value: m.port ?? 465, inputmode: 'numeric', autocomplete: 'off' });
   const user = h('input', { value: m.user ?? '', autocomplete: 'off' }), password = h('input', { type: 'password', autocomplete: 'new-password', placeholder: m.user ? 'As before' : '' }), from = h('input', { value: m.from ?? '', type: 'email', placeholder: 'deck@example.com', autocomplete: 'off' });
@@ -519,8 +526,11 @@ async function settingsPage() {
         h('p', { class: 'mut' }, 'VueDeck writes to every owner when something breaks and when it works again. Use the mail server of your email provider.'),
         h('div', { class: 'two' }, field('Mail server', host), field('Port', port)), h('div', { class: 'two' }, field('User', user), field('Password', password)), field('Sender’s address', from), error,
         h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and send a test'), m.host ? button('Stop sending email', step(stop), 'bad') : null))),
+      storage,
       card('Address', h('div', { class: 'pad stack' }, h('p', {}, location.origin),
-        h('p', { class: 'mut small' }, 'To move VueDeck to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo vuedeck-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo vuedeck address new.example.com you@example.com')))),
+        h('p', { class: 'mut small' }, 'To move VueDeck to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo vuedeck-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo vuedeck address new.example.com you@example.com'))),
+      card('Version', h('div', { class: 'pad stack' }, h('p', {}, `VueDeck ${me.version ?? ''}`),
+        h('p', { class: 'mut small' }, 'To update, copy the new VueDeck to a folder on its server and run this. It makes a copy of the data first. If the new version does not start, the old one comes back with its data.'), h('p', { class: 'link' }, 'sudo vuedeck update new-folder')))),
   ] };
 }
 

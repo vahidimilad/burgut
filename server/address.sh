@@ -24,3 +24,12 @@ write_address() {
   [ -z "$web" ] || docker rm -f vuedeck-door > /dev/null 2>&1 || true
   [ -n "$web" ] || docker compose --profile web rm -sf caddy > /dev/null 2>&1 || true
 }
+
+# Builds and starts the program in this folder. The web server starts again only when its settings changed.
+start_new() {
+  local web="/var/lib/vuedeck/Caddyfile.used"
+  docker compose up -d --build --wait || return 1
+  if [ -f "$web" ] && ! cmp -s Caddyfile "$web" && docker compose ps --services | grep -qx caddy; then docker compose up -d --force-recreate --no-deps --wait caddy || return 1; fi
+  cp Caddyfile "$web"
+  wake_helper
+}

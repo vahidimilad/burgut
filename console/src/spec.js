@@ -86,10 +86,21 @@ export function cleanSpec(s, old) {
 export const showSpec = (s) => ({ ...s, env: s.env.map((e) => (e.secret ? { ...e, value: null } : e)), login: s.login && { user: s.login.user } });
 
 /** The task for the server. */
-export const taskOf = (app, n, s, digest) => ({
+export const taskOf = (app, n, s, digest, restore = null) => ({
+  restore,
   app: app.name, group: app.grp, alias: app.alias, release: n, image: s.image, digest: digest || null, copies: s.copies, port: s.port, memory: s.memory, cpu: s.cpu, check: s.check,
   domains: s.domains, env: s.env.map((e) => [e.name, e.value, e.secret]), volumes: s.volumes.map((v) => [v.name, v.path]), command: s.command, login: s.login && [s.login.user, s.login.password],
 });
+
+/** A command on a timer: what it runs and for how long at most. */
+export function cleanJob({ command, minutes }, name) {
+  need(isName(name), 'Give it a short name with small letters, numbers and -, such as clean-up.');
+  const words = list(command, 100, 'parts in the command');
+  need(words.length && words.every((c) => text(c, 4000) && c), 'Type the command.');
+  const most = Number(minutes);
+  need(Number.isInteger(most) && most >= 1 && most <= 360, 'It may run for 1 to 360 minutes.');
+  return { command: words, minutes: most };
+}
 
 // ---- Compose files ----
 

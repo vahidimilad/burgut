@@ -11,13 +11,13 @@ import { rangeOf, slots, tidyHistory } from './history.js';
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
 const CODE_MS = HOUR, SILENT_MS = 3 * MINUTE, WAIT_MS = 25_000, TASK_MS = 45_000, MOST = 100;
 /** What a server may allow besides watching. The server decides, in its own settings. */
-export const ALLOW = ['logs', 'restart', 'errors', 'publish'];
-const NEEDS = { logs: 'logs', search: 'logs', restart: 'restart', deploy: 'publish', undeploy: 'publish' };
+export const ALLOW = ['logs', 'restart', 'errors', 'publish', 'shell'];
+const NEEDS = { logs: 'logs', search: 'logs', restart: 'restart', deploy: 'publish', undeploy: 'publish', backup: 'publish', job: 'publish', shell: 'shell' };
 /** When to send an alarm, in percent. Each must last a while, so a short peak sends nothing. */
 export const LIMITS = { disk: 85, memory: 92, busy: 90 };
 const NEAR = 0.92, LOOPS = 3; // of a service's own memory limit; restarts in ten minutes
 const SERVICES = 200, KEPT_NAMES = 1000, PROBLEMS = 100; // of one server, so that one in the wrong hands cannot fill VueDeck
-const CALLS = { report: 30, next: 240, done: 240 }; // a minute
+const CALLS = { report: 30, next: 240, done: 240, 'shell/out': 500, 'shell/in': 500, storage: 300 }; // a minute
 const WEEK = 7 * 24 * 60 * 60_000;
 
 const num = (v, most = 1e18) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(v, most) : 0);
@@ -71,7 +71,7 @@ export function findProblems(id, r, limits = LIMITS) {
   return out;
 }
 
-export function createServers({ store, now, allow, origin, problems, errors, apps, note }) {
+export function createServers({ store, now, allow, origin, problems, errors, apps, more, note }) {
   const startedAt = now();
   const lines = new Map(); // server id → { tasks, poll }
   const names = new Map(); // server id → the services that have graphs, read again every hour
@@ -133,6 +133,7 @@ export function createServers({ store, now, allow, origin, problems, errors, app
         keepServices(row, r, before);
         apps.receive(row.id, body.apps);
       }
+      apps.ended(row.id, body.care, body.doing); // also when Docker did not answer this time: the server says it only once
       store.run('UPDATE servers SET seen_at = ?, report = ? WHERE id = ?', now(), JSON.stringify(r), row.id);
       for (const { step, at } of slots(now())) {
         store.run(`INSERT INTO readings (server, step, at, n, busy, memory, disk, came, went) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET n = n + 1,
@@ -155,7 +156,7 @@ export function createServers({ store, now, allow, origin, problems, errors, app
         if (l.poll === end) l.poll = null;
         answer(ok(body));
       };
-      const timer = setTimeout(() => end({}), WAIT_MS);
+      const timer = setTimeout(() => end({}), WAIT_MS).unref();
       l.poll = end;
       onGone?.(() => end({}));
     });
@@ -166,7 +167,7 @@ export function createServers({ store, now, allow, origin, problems, errors, app
     t.done(error ? { error: 'failed', text: str(error, 200) } : { result: typeof result === 'string' ? result.slice(0, 250_000) : '' });
     return ok();
   }
-  const HELPER = { report, next, done };
+  const HELPER = { report, next, done, ...more };
 
   /** Gives the helper a task and waits for its answer. Without a service it is about all of them. */
   function ask(row, action, service, more = {}) {
