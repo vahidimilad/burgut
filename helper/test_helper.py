@@ -444,7 +444,12 @@ class CaresFor(unittest.TestCase):
     def tearDown(self):
         for n, v in self.kept.items():
             setattr(helper, n, v)
-        self.dir.cleanup()
+        for _ in range(40):  # a backup thread of the test may still write its last file
+            try:
+                self.dir.cleanup()
+                break
+            except OSError:
+                time.sleep(0.05)
 
     def files(self):
         return os.listdir(self.dir.name + '/backups/shop')
