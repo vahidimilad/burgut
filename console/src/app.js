@@ -6,6 +6,7 @@ import { createAccess } from './access.js';
 import { no, ok } from './answers.js';
 import { createApps } from './apps.js';
 import { createCare } from './care.js';
+import { createEmails } from './emails.js';
 import { createErrors } from './errors.js';
 import { createLimiter, networkOf } from './limits.js';
 import { createMail } from './mail.js';
@@ -29,16 +30,18 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const settings = createSettings({ store, keys });
   const mail = createMail({ settings, make: makeTransport });
 
+  /** When each kind of email goes out: right away, in a summary, or never (emails.js). */
+  const emails = createEmails({
+    settings, store, now, mail, origin, recipients: (to) => access.recipients(to), owners: () => access.owners(), note: (staff, what) => access.note(staff, what),
+    passkeysOf: (staff) => store.get('SELECT count(*) n FROM passkeys WHERE staff = ?', staff).n,
+  });
   /** Emails the owners; with `to` ({ area, about }) everyone whose role covers it and who wants alarm emails. */
-  async function tell(subject, text, to) {
-    for (const email of to ? access.recipients(to) : access.owners()) {
-      await mail.send(email, `Burgut: ${subject}`, `${text}\n\nOpen Burgut: ${origin}\n`).catch((err) => console.error(`email not sent: ${err?.code ?? err?.name ?? 'error'}`));
-    }
-  }
+  const teller = (kind) => (subject, text, to) => emails.tell(kind, subject, text, to);
+  const tell = teller('security');
   const note = (staff, what, about) => access.note(staff, what, about);
   const roles = createRoles({ store, now, note });
-  const problems = createProblems({ store, now, allow, tell });
-  const errors = createErrors({ store, now, tell, note });
+  const problems = createProblems({ store, now, allow, tell: teller('problems') });
+  const errors = createErrors({ store, now, tell: teller('errors'), note });
   const shell = createShell({
     now, note, tell, access: { ask: (use) => access.askPasskey(use), prove: (use, response) => access.provePasskey(use, response), email: (s) => access.myEmail(s) },
     send: (id, data) => servers.ask(id, 'shell', data), serverOf: (id) => servers.serverOf(id),
@@ -51,12 +54,12 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const storage = createStorage({ settings, now, problems, note, copy: store.copy, secret, work, ask: askStorage, allow, tell, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
   const care = createCare({ store, keys, now, note, ask: servers.ask, storage, apps: apps.care });
   const sites = createSites({ store, now, problems, note, fetchImpl, lookup });
-  const sender = createMailRoutes({ settings, mail, note, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
+  const sender = createMailRoutes({ settings, mail: { send: emails.deliver, failed: mail.failed }, note, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
   const access = createAccess({
-    store, keys, now, origin, allow, nonces, tell, roles, mail: { ready: () => !!settings.read('mail'), send: (to, subject, text) => mail.send(to, subject, text) },
+    store, keys, now, origin, allow, nonces, tell, roles, mail: { ready: emails.signin, send: (to, subject, text) => emails.deliver(to, subject, text) },
     more: {
-      ...servers.routes, ...errors.routes, ...sites.routes, ...apps.routes, ...care.routes, ...storage.routes, ...shell.routes,
-      overview: { who: 'all', run: (_, s) => ok({ errors: errors.open(s), problems: problems.list(s), servers: servers.all(s), sites: s.may('alarms', 'read') ? sites.all() : [], apps: apps.all(s), mail: !settings.read('mail') ? 'none' : mail.failed() ? 'failed' : 'ok' }) },
+      ...servers.routes, ...errors.routes, ...sites.routes, ...apps.routes, ...care.routes, ...storage.routes, ...shell.routes, ...emails.routes,
+      overview: { who: 'all', run: (_, s) => ok({ errors: errors.open(s), problems: problems.list(s), servers: servers.all(s), sites: s.may('alarms', 'read') ? sites.all() : [], apps: apps.all(s), mail: emails.state() }) },
       about: { who: 'all', run: () => ok(VERSIONS) },
       mail: { who: 'all', run: sender.read },
       'mail/save': { who: 'owner', fresh: true, run: sender.save },
@@ -89,9 +92,9 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   return {
     handle, room,
     /** Run every minute. */
-    look: async () => { servers.look(); errors.look(); apps.look(); shell.look(); await Promise.all([sites.look(), care.look(), storage.look()]); },
+    look: async () => { servers.look(); errors.look(); apps.look(); shell.look(); await Promise.all([sites.look(), care.look(), storage.look(), emails.look()]); },
     /** Deletes what is no longer needed. Run every hour. */
-    tidy: () => { access.tidy(); servers.tidy(); errors.tidy(); sites.tidy(); apps.tidy(); },
+    tidy: () => { access.tidy(); servers.tidy(); errors.tidy(); sites.tidy(); apps.tidy(); emails.tidy(); },
     /** One of our own paths, so it is safe to write in a log. */
     known: (path) => HELPER.includes(path) || (path.startsWith('/api/') && access.known(path.slice(5))),
   };

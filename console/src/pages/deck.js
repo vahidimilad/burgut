@@ -18,6 +18,7 @@ const WORDS = {
   no_mail: 'Burgut cannot send email yet, so passwords are off. Use a passkey.', mail_send: 'The email could not be sent. Try again in a minute.', link: 'This link was used or is too old. Ask for a new one.',
   password_short: 'Use at least 12 characters.', password_long: 'Use at most 200 characters.', password_common: 'That password is too easy to guess. Try a few unrelated words.', password_email: 'Do not use your email address in your password.', password_twice: 'The two passwords are not the same.',
   same_email: 'That is already your address.', email_taken: 'Someone else on the team uses that address.', not_yours: 'This link is for someone else. Sign in as that person to use it.', last_way: 'Add a passkey first. Without a password or passkey you could not sign in.', no_password: 'You have no password. Use a passkey.',
+  emails_kind: 'Choose one of the listed options for each kind of email.', emails_summary: 'Choose when the summary is sent: at least one hour of the day, at most six.', emails_limit: 'The limit is a whole number of emails a month, or empty for none.', emails_passkey: 'Add a passkey on “Your sign-in” first. Without sign-in emails, a passkey is the only way in.',
   mail_host: 'Check the mail server’s name.', mail_port: 'Check the port. Usually it is 465 or 587.', mail_from: 'Check the sender’s address.', mail_password: 'Type the password.', mail_test: 'The test email could not be sent, so nothing was saved. Check the name, port, user and password.',
 };
 export const words = (error) => WORDS[error] ?? 'Something went wrong. Try again.';
@@ -365,7 +366,8 @@ async function overviewPage() {
         : o.servers.length + o.sites.length ? banner('Everything is running', null, 'blu', 'ok') : null,
       o.errors ? h('a', { class: 'plain', href: '#errors' }, banner(`${many(o.errors, 'kind')} of errors in the logs`, 'Open the Errors page to read them, or mark them as solved.', 'blu', 'info')) : null,
       o.mail === 'none' && owner() ? banner('Burgut cannot email you yet', h('span', {}, 'Problems show only here until you ', h('a', { href: '#settings' }, 'set up email'), '.'), 'blu', 'info') : null,
-      o.mail === 'failed' ? banner('The last email could not be sent', owner() ? h('a', { href: '#settings' }, 'Check the email sender') : 'Tell an owner.') : null,
+      o.mail === 'failed' ? banner('The last email could not be sent', owner() ? h('a', { href: '#settings' }, 'Check the email sender') : 'Tell an owner.') :
+      o.mail === 'limit' ? banner('The monthly email limit is reached', owner() ? h('span', {}, 'Alarms wait for next month’s summary. ', h('a', { href: '#settings' }, 'Change the limit')) : 'Alarms show only here until next month.', 'blu', 'info') : null,
       h('div', { class: 'cols' },
         can('servers') ? card('Servers', o.servers.length ? h('div', { class: 'rows' }, o.servers.map(serverRow)) : empty(can('servers', 'add') ? h('a', { href: '#servers' }, 'Add your first server') : 'None yet.')) : null,
         o.apps.length ? card('Apps', h('div', { class: 'rows' }, o.apps.map(appRow))) : null,
@@ -631,8 +633,50 @@ async function sitePage(id) {
 
 // ---- Settings ----
 
+/** When Burgut sends email: each kind right away, in a summary, or never; one server can differ; and a monthly limit. */
+async function emailsCard(redraw) {
+  const e = await api('emails');
+  const MODE = { now: 'Right away', summary: 'In the summary', off: 'Off' };
+  const pick = (all, value) => { const el = h('select', {}, all.map(([v, t]) => h('option', { value: String(v) }, t))); el.value = String(value); return el; };
+  const error = h('p', { class: 'error', role: 'alert' });
+  const kinds = Object.fromEntries(e.kindsOf.map((k) => [k.key, pick(k.modes.map((m) => [m, MODE[m]]), e.kinds[k.key])]));
+  const own = e.servers.map((sv) => ({ id: sv.id, name: sv.name, problems: pick([['', 'As above'], ...Object.entries(MODE)], sv.problems ?? ''), errors: pick([['', 'As above'], ...Object.entries(MODE)], sv.errors ?? '') }));
+  const hour = (n) => `${String(n).padStart(2, '0')}:00`;
+  const how = pick([['daily', 'Every day'], ['weekly', 'Once a week'], ['hours', 'Every few hours']], e.summary.how);
+  const hours = pick([1, 2, 3, 4, 6, 8, 12, 24].map((n) => [n, n === 1 ? 'Every hour' : `Every ${n} hours`]), e.summary.hours);
+  const day = pick(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => [i, d]), e.summary.day);
+  const at = h('input', { value: e.summary.at.map(hour).join(', '), placeholder: '08:00, 18:00', autocomplete: 'off' });
+  const limit = h('input', { value: e.limit ?? '', inputmode: 'numeric', placeholder: 'No limit', autocomplete: 'off' });
+  const whenAt = field('At these hours (your time)', at), whenDay = field('Day', day), whenHours = field('How often', hours);
+  const show = () => { whenAt.hidden = how.value === 'hours'; whenDay.hidden = how.value !== 'weekly'; whenHours.hidden = how.value !== 'hours'; };
+  how.addEventListener('change', show);
+  show();
+  const save = async () => {
+    const times = at.value.split(/[,;\s]+/).filter(Boolean).map((t) => (/^([01]?\d|2[0-3])(:00)?$/.test(t) ? Number(t.split(':')[0]) : NaN));
+    await api('emails/save', {
+      kinds: Object.fromEntries(Object.entries(kinds).map(([k, el]) => [k, el.value])),
+      servers: own.map((sv) => ({ id: sv.id, ...(sv.problems.value ? { problems: sv.problems.value } : null), ...(sv.errors.value ? { errors: sv.errors.value } : null) })),
+      summary: { how: how.value, hours: Number(hours.value), day: Number(day.value), at: how.value === 'hours' ? e.summary.at : times, zone: -new Date().getTimezoneOffset() },
+      limit: limit.value.trim() === '' ? null : Number(limit.value),
+    });
+    say('Saved.');
+    await redraw();
+  };
+  return card('What Burgut emails', h('form', { class: 'pad form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); void run(ev.submitter, save, error); } },
+    e.full ? banner('The monthly limit is reached', 'Alarms wait for the first summary of next month. Sign-in emails still go out.') : null,
+    h('p', { class: 'mut' }, 'Choose for each kind of email: right away, kept for one summary email with the list attached as a text file, or off. What is off still shows on the pages here.'),
+    e.kindsOf.map((k) => field(k.name, kinds[k.key])),
+    h('p', { class: 'mut small' }, 'With sign-in emails off, passwords stop working and everyone signs in with a passkey.'),
+    h('h3', {}, 'The summary'), h('div', { class: 'two' }, field('When', how), whenHours, whenDay), whenAt,
+    h('p', { class: 'mut small' }, e.waiting ? `${many(e.waiting, 'notice')} waiting for the next summary.` : 'Nothing is waiting. No summary is sent when there is nothing to tell.'),
+    own.length ? [h('h3', {}, 'One server differently'), own.map((sv) => h('div', { class: 'two' }, field(`${sv.name}: problems`, sv.problems), field(`${sv.name}: errors`, sv.errors)))] : null,
+    h('h3', {}, 'Monthly limit'), field('Most emails a month', limit),
+    h('p', { class: 'mut small' }, `Sent this month: ${number(e.month)}. At the limit, alarms wait for next month’s first summary. Sign-in emails are not held back.`),
+    error, h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save'))));
+}
+
 async function settingsPage() {
-  const [m, storage] = await Promise.all([api('mail'), storageCard(redraw)]);
+  const [m, storage, emails] = await Promise.all([api('mail'), storageCard(redraw), owner() ? emailsCard(redraw) : null]);
   const error = h('p', { class: 'error', role: 'alert' });
   const host = h('input', { value: m.host ?? '', placeholder: 'smtp.example.com', autocomplete: 'off' }), port = h('input', { value: m.port ?? 465, inputmode: 'numeric', autocomplete: 'off' });
   const user = h('input', { value: m.user ?? '', autocomplete: 'off' }), password = h('input', { type: 'password', autocomplete: 'new-password', placeholder: m.user ? 'As before' : '' }), from = h('input', { value: m.from ?? '', type: 'email', placeholder: 'deck@example.com', autocomplete: 'off' });
@@ -654,6 +698,7 @@ async function settingsPage() {
         h('p', { class: 'mut' }, 'Burgut writes to every owner, and to each person whose role covers it, when something breaks and when it works again. Use the mail server of your email provider.'),
         h('div', { class: 'two' }, field('Mail server', host), field('Port', port)), h('div', { class: 'two' }, field('User', user), field('Password', password)), field('Sender’s address', from), error,
         h('div', { class: 'btns' }, owner() ? h('button', { class: 'btn fill' }, 'Save and send a test') : null, m.host && owner() ? button('Stop sending email', step(stop), 'bad') : null))),
+      m.host ? emails : null,
       storage,
       owner() ? downloadCard() : null,
       card('Address', h('div', { class: 'pad stack' }, h('p', {}, location.origin),

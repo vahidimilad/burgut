@@ -4,10 +4,13 @@ import { test } from 'node:test';
 import { DAY, HOUR, make, MIN, service } from './kit.mjs';
 
 const settle = () => new Promise((r) => setImmediate(r));
+const NOW = { kinds: { problems: 'now', errors: 'summary', security: 'now', signin: 'now' }, servers: [], summary: { how: 'daily', hours: 6, at: [8], day: 1, zone: 0 }, limit: null };
 async function ready(allow = ['logs', 'errors']) {
   const t = await make();
   const owner = await t.join('owner@example.com', 'owner');
   await owner.ask('mail/save', { host: 'smtp.example.com', port: 465, user: 'u', password: 'p', from: 'deck@example.com' });
+  // New installs keep errors for a daily summary; these tests are about the emails that go out right away.
+  assert.equal((await owner.ask('emails/save', { ...NOW, kinds: { ...NOW.kinds, errors: 'now' } })).status, 200);
   t.mail.length = 0;
   const s = await t.server(owner.ask, 'Web', allow);
   const error = (text, more = {}) => ({ service: 'maps', shape: text, text, more: ['    at f'], n: 1, first: t.clock.t - 5000, last: t.clock.t - 1000, ...more });

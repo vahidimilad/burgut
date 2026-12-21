@@ -41,6 +41,7 @@ Open the link within 48 hours and make a passkey: with your phone, a security ke
 Then:
 
 - **Settings → Mail** takes a mail server (SMTP) for the alarms. Without it you get no emails.
+- **Settings → What Burgut emails** says which emails go right away, which wait for a summary with the list attached as a text file, and which are off. You can also set a highest number of emails a month.
 - **Settings → Backups** takes an S3 storage. Without it, backups stay on the same disk.
 - **Servers → Add a server** connects the servers you want to watch. See [servers.md](servers.md).
 

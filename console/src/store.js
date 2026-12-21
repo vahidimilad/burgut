@@ -77,6 +77,16 @@ CREATE TABLE IF NOT EXISTS settings (
   value BLOB NOT NULL                 -- encrypted
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS mail_queue ( -- notices that wait for the next summary email
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  area TEXT,                          -- with about: whose role covers it; without: the owners
+  about TEXT,
+  subject TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS servers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

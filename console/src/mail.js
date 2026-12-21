@@ -3,7 +3,7 @@ import { createTransport } from 'nodemailer';
 
 export function createMail({ settings, make = createTransport }) {
   let failed = false;
-  const send = async (to, subject, text, s = settings.read('mail')) => {
+  const send = async (to, subject, text, s = settings.read('mail'), attachments = undefined) => {
     if (!s) return false;
     const local = ['localhost', '127.0.0.1', 'mail'].includes(s.host); // a test mailbox on the same machine
     const transport = make({
@@ -11,7 +11,7 @@ export function createMail({ settings, make = createTransport }) {
       connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000,
     });
     try {
-      await transport.sendMail({ from: { name: 'Burgut', address: s.from }, to, subject, text });
+      await transport.sendMail({ from: { name: 'Burgut', address: s.from }, to, subject, text, ...(attachments ? { attachments } : null) });
       failed = false;
       return true;
     } catch (err) {

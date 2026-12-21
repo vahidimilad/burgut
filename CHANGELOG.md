@@ -1,5 +1,12 @@
 # Changes
 
+## v0.7.0
+
+- **What Burgut emails:** owners choose in Settings, for each kind of email, whether it goes right away, waits for one summary email, or is off: problems and when they are over, errors found in the logs, security notices, and sign-in codes and links. The summary comes every few hours, every day at the hours you choose, or once a week, with the full list attached as a text file. No summary is sent when there is nothing to tell. One server can differ from the rest.
+- **Monthly limit:** an optional highest number of emails a month. At the limit, alarms wait for the first summary of the next month, and the Overview page says so. Sign-in emails are never held back.
+- **New installs** send errors found in the logs as a daily summary, and everything else right away. An update changes errors to the daily summary too: choose "Right away" in Settings to keep the old way.
+- **Sign-in emails off** makes passwords stop working, so everyone signs in with a passkey. Only an owner who has a passkey can turn them off.
+
 ## v0.6.1
 
 - **Download a backup:** owners can take an encrypted backup of Burgut home from Settings, after a fresh check. One at a time, at most six an hour, written in the action log, and every owner gets an email. It is the same file `sudo burgut restore` takes, and it opens only with the backup key.
