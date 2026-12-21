@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 REPO = os.environ.get('BURGUT_REPO', 'vahidimilad/burgut')  # where releases come from
 GUARD = os.environ.get('BURGUT_GUARD', '/run/burgut-guard')  # written every minute by burgut-guard.service when the firewall rules are in place
 CONFIG = os.environ.get('BURGUT_CONFIG', '/etc/burgut/helper.json')
