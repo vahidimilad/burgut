@@ -3,7 +3,7 @@
 | On Burgut's server | What it does |
 |---|---|
 | `sudo burgut update new-folder` | Takes a newer version from a folder or `.tar.gz`. It copies the data first. If the new version does not start, the old one comes back with its data. |
-| `sudo burgut backup new-folder` | Writes one encrypted file with everything Burgut knows. With a storage in Settings this also happens every day. |
+| `sudo burgut backup new-folder` | Writes one encrypted file with everything Burgut knows. With a storage in Settings this also happens every day. An owner can also take the same file home from **Settings → Download a backup**, after a fresh check; every owner gets an email when one is taken. |
 | `sudo burgut restore file.bgt` | Puts such a file back, also on a new server. It asks for the backup key. Use the same address, because passkeys belong to it. People are also as they were then, so look at the Team page after it. |
 
 After an update, run `sudo burgut-helper update` on each server you watch. It takes the helper from the same GitHub release, never from Burgut, so it works the same for a Burgut you have updated from a folder. For a fork or a server without GitHub: `sudo burgut-helper update burgut-vX.Y.Z.tar.gz`.

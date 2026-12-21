@@ -1,3 +1,4 @@
+import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -66,6 +67,19 @@ async function readBody(req, most) {
   }
 }
 
+/** A file to take home, such as a backup. `done` deletes it afterwards, also when the browser hangs up. */
+function sendFile(res, { file, name, done }) {
+  let ended = false;
+  const end = () => { if (!ended) { ended = true; done?.(); } };
+  res.on('close', end);
+  if (res.destroyed) return end();
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${String(name).replace(/[^\w.-]/g, '_')}"`,
+    'Content-Length': statSync(file).size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+  });
+  createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}
+
 const server = createServer(async (req, res) => {
   const path = (req.url ?? '').split('?')[0];
   const send = (status, body, cookie) => {
@@ -94,6 +108,7 @@ const server = createServer(async (req, res) => {
       method: req.method, path, auth: req.headers.authorization, body, ip, from: req.headers.origin, cookies: req.headers.cookie,
       onGone: (call) => res.on('close', call),
     });
+    if (answer.file) return sendFile(res, answer);
     if (!res.destroyed) send(answer.status, answer.body, answer.cookie);
   } catch (err) {
     if (req.destroyed && !req.complete) return; // the caller hung up: not a failure of ours

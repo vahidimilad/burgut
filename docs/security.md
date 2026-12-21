@@ -45,6 +45,7 @@ A server that allows nothing can never be changed from Burgut, even by an owner 
 - **Sessions** end after 30 minutes without use and after 12 hours at most. The cookie is `__Host-`, `HttpOnly`, `Secure` and `SameSite=Strict`.
 - **Emails and people without the right to change a thing** get fixed sentences such as "A service does not run as it should". Text that comes from a server (names, errors, output) is shown only on the page, to people whose role may change it, so a server in the wrong hands cannot put a convincing message or link in an email.
 - **A restore of Burgut** keeps out everyone removed since the backup was made, and prints who can sign in.
+- **Download a backup** in Settings is for owners only, never for a role. It needs a fresh check, runs one at a time and at most six times an hour, is written in the action log, and emails every owner. The file holds everything Burgut knows, but only the backup key opens it; anyone with both the file and the key has all of Burgut's data, so keep them apart.
 - **The action log** keeps who did what for a year. Owners get an email when someone is added, a command window opens, and other serious changes happen.
 - `sudo burgut owner you@example.com` on Burgut's own server always gives a way back in. Whoever is root there owns Burgut.
 

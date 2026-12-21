@@ -48,7 +48,7 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
     apps: { receive: (id, list) => apps.receive(id, list), ended: (id, ended, doing) => care.receive(id, ended, doing), problems: (id, r) => [...apps.problems(id, r), ...care.problems(id)] },
   });
   const apps = createApps({ store, keys, now, origin, note, resolve, ask: servers.ask, serverOf: servers.serverOf });
-  const storage = createStorage({ settings, now, problems, note, copy: store.copy, secret, work, ask: askStorage });
+  const storage = createStorage({ settings, now, problems, note, copy: store.copy, secret, work, ask: askStorage, allow, tell, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
   const care = createCare({ store, keys, now, note, ask: servers.ask, storage, apps: apps.care });
   const sites = createSites({ store, now, problems, note, fetchImpl, lookup });
   const sender = createMailRoutes({ settings, mail, note, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });

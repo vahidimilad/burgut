@@ -1,5 +1,10 @@
 # Changes
 
+## v0.6.1
+
+- **Download a backup:** owners can take an encrypted backup of Burgut home from Settings, after a fresh check. One at a time, at most six an hour, written in the action log, and every owner gets an email. It is the same file `sudo burgut restore` takes, and it opens only with the backup key.
+- **Firewall:** a new install switches on ufw when the server has it and it is off, letting in only SSH (the port it really listens on), 80 and 443. It never switches it on without an SSH rule in place, and leaves a firewall that is already on as it is.
+
 ## v0.6.0
 
 - **Roles:** owners, and roles the team makes, each saying what its people may see, add, change and remove in each area, on all or chosen servers and apps. Lists show only what a role covers. Old viewers keep what they had, as the role "Viewer". Alarm emails go to everyone whose role covers what broke, and each person can turn them off.

@@ -122,7 +122,7 @@ function cleanPlace(s, old) {
 }
 
 /** `copy(file)` writes a whole copy of the database to a file. */
-export function createStorage({ settings, now, problems, note, copy, secret, work, ask = askStorage }) {
+export function createStorage({ settings, now, problems, note, copy, secret, work, ask = askStorage, allow = () => true, tell = async () => {}, emailOf = () => 'an owner' }) {
   const read = () => settings.read('storage');
   const place = (folder) => { const s = read(); return s && { ...s, place: `burgut/${folder}/` }; };
   const key = () => openKey(settings);
@@ -155,6 +155,33 @@ export function createStorage({ settings, now, problems, note, copy, secret, wor
     } finally {
       for (const f of [plain, file]) rmSync(f, { force: true });
       busy = false;
+    }
+  }
+
+  let sending = 0; // when a download began; one at a time, and given up after a while if it never ended
+  /**
+   * An owner takes a backup of Burgut home: the same file as the daily one, encrypted with the backup key. The answer is a
+   * file that server.js sends and then deletes with `done`.
+   */
+  async function download(_, who) {
+    const at = now();
+    if (sending && at - sending < 10 * 60_000) return no(409, 'care_busy');
+    if (!allow(`download ${who.staff}`, 6, 60 * 60_000)) return no(429, 'wait');
+    sending = at;
+    const plain = `${work}/download-${random(8)}.db`, file = `${work}/download-${random(8)}.bgt`;
+    let given = false;
+    try {
+      copyWithSecret(copy, plain, secret);
+      const name = await lock(plain, file, key().key, at);
+      note(who.staff, 'downloaded a backup of Burgut');
+      let email = 'an owner';
+      try { email = emailOf(who); } catch { /* the log has who */ }
+      await tell('a backup of Burgut was downloaded', `A backup of Burgut was downloaded by ${email}. It holds everything Burgut knows, encrypted with the backup key, so nobody can open it without that key.\n\nIf nobody on your team did this, check the action log in Burgut and remove whoever should not be there.`);
+      given = true;
+      return { status: 200, file, name, done: () => { rmSync(file, { force: true }); sending = 0; } };
+    } finally {
+      rmSync(plain, { force: true });
+      if (!given) { rmSync(file, { force: true }); sending = 0; }
     }
   }
 
@@ -191,6 +218,7 @@ export function createStorage({ settings, now, problems, note, copy, secret, wor
       return ok();
     } },
     'storage/key': { who: 'owner', fresh: true, run: (_, who) => { note(who.staff, 'looked at the backup key'); return ok({ key: key().key }); } },
+    'storage/download': { who: 'owner', fresh: true, run: download },
     'storage/kept': { who: 'owner', run: () => { settings.write('backup-key', { ...key(), kept: true }); return ok(); } },
   };
   return { key: () => key().key, keyOf, ask, kept, place, look: self, routes };

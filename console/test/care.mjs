@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { lock, unlock } from '../src/storage.js';
+import { COPY, lock, unlock } from '../src/storage.js';
+import { openStore } from '../src/store.js';
 import { cleanWhen, nextAt } from '../src/times.js';
 import { DAY, HOUR, make, MIN, service } from './kit.mjs';
 
@@ -368,4 +371,56 @@ test('the time without a good backup follows the plan: two days for a daily one,
     await again();
     assert.equal(await stale(), true, `${when.every}: now`);
   }
+});
+
+test('an owner takes a backup of Burgut home: a fresh check, one at a time, logged, told, and it comes back with burgut restore', async () => {
+  const t = await make();
+  const { ask, passkey } = await t.join('owner@example.com', 'owner');
+  await ask('mail/save', { host: 'smtp.example.com', port: 465, user: 'u', password: 'p', from: 'deck@example.com' });
+  const viewer = await t.join('viewer@example.com', 'viewer');
+  assert.equal((await viewer.ask('storage/download')).body.error, 'role', 'not for roles, not even one that sees Settings');
+  const again = async () => ask('again', { response: passkey.use((await ask('again/start')).body.options) });
+
+  const r = await ask('storage/download');
+  assert.equal(r.status, 200);
+  assert.match(r.name, COPY);
+  assert.ok(existsSync(r.file));
+  assert.equal((await ask('storage/download')).body.error, 'care_busy', 'one at a time');
+  assert.match(t.store.get('SELECT what FROM log ORDER BY id DESC LIMIT 1').what, /downloaded a backup of Burgut/);
+  const told = t.mail.at(-1);
+  assert.match(told.subject, /a backup of Burgut was downloaded/);
+  assert.match(told.text, /by owner@example\.com/);
+
+  // The file is what "sudo burgut restore" takes: the key, a new line, the backup.
+  const key = (await ask('storage/key')).body.key, dir = mkdtempSync(join(tmpdir(), 'burgut-restore-')), db = join(dir, 'deck.db');
+  try {
+    const out = spawnSync(process.execPath, ['--no-warnings', 'bin/deck.js', 'restore', r.name], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, DATABASE: db }, input: Buffer.concat([Buffer.from(`${key}\n`), readFileSync(r.file)]),
+    });
+    assert.equal(out.status, 0, String(out.stderr));
+    assert.equal(String(out.stdout).trim(), t.secret);
+    assert.match(String(out.stderr), /Owner\s+owner@example\.com/);
+    const back = openStore(db);
+    assert.equal(back.get("SELECT count(*) n FROM staff WHERE role = 'owner'").n, 1);
+    assert.equal(back.get('SELECT count(*) n FROM staff_sessions').n, 0, 'sessions of then do not open again');
+    back.close();
+    const renamed = spawnSync(process.execPath, ['--no-warnings', 'bin/deck.js', 'restore', r.name.replace('.bgt', ' (1).bgt')], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, DATABASE: join(dir, 'renamed.db') }, input: Buffer.concat([Buffer.from(`${key}\n`), readFileSync(r.file)]),
+    });
+    assert.equal(renamed.status, 0, `a browser may rename a second download: ${renamed.stderr}`);
+    const wrong = spawnSync(process.execPath, ['--no-warnings', 'bin/deck.js', 'restore', r.name], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, DATABASE: join(dir, 'other.db') }, input: Buffer.concat([Buffer.from('not-the-key\n'), readFileSync(r.file)]),
+    });
+    assert.equal(wrong.status, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  r.done();
+  assert.ok(!existsSync(r.file), 'deleted after it was sent');
+
+  t.clock.t += 6 * MIN;
+  assert.equal((await ask('storage/download')).body.error, 'fresh', 'an old check is not enough');
+  await again();
+  for (let n = 2; n <= 6; n++) { const x = await ask('storage/download'); assert.equal(x.status, 200, `download ${n}`); x.done(); }
+  assert.equal((await ask('storage/download')).body.error, 'wait', 'six an hour');
 });

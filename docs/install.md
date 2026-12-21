@@ -12,7 +12,9 @@ Burgut does not need its own server, but it is safest on one: whoever controls t
 
 Where you bought the domain, add an **A record** for the address you want (such as `deck` in `example.com`) with the server's IPv4 address. Add an **AAAA record** too if the server has IPv6. Some minutes later the address leads to the server.
 
-Open ports **80** and **443** in the server's firewall and in the hosting company's firewall, if it has one. HTTPS comes by itself through Let's Encrypt.
+Open ports **80** and **443** in the hosting company's firewall, if it has one. HTTPS comes by itself through Let's Encrypt.
+
+On the server itself, the installer switches on the firewall (ufw) when it is there and off: only SSH, 80 and 443 come in. It lets in the port SSH really listens on before it switches the firewall on, and leaves it off when it cannot, so you are not locked out. A firewall that is already on is left as it is; it must let in 80/tcp and 443. Docker publishes 80 and 443 past ufw by itself, so those two always come in while Burgut runs.
 
 ## 2. Install
 

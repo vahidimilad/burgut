@@ -1,5 +1,5 @@
 /** Backups and timed jobs of an app, and the storage for backups in Settings. */
-import { api, can, owner, post, run, step } from './deck.js';
+import { api, apiFile, can, owner, post, run, step } from './deck.js';
 import { at, banner, button, card, empty, field, h, many, number, open, pill, say, size, sure, table } from './kit.js';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -134,4 +134,18 @@ export async function storageCard(redraw) {
     owner() ? h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and try it'), s.url ? button('Stop using it', step(remove), 'bad') : null) : h('p', { class: 'mut small' }, 'Only owners can change this.'),
     s.kept !== null && owner() ? h('div', { class: 'stack' }, s.kept ? null : banner('Save the key of your backups', 'Without it nobody can open them if Burgut is lost.'), h('div', {}, button('Show the backup key', step(async () => { if (await showKey()) await redraw(); })))) : null,
     h('p', { class: 'mut small' }, 'The access key stays in Burgut: your servers never get it, and they cannot delete what is in the storage. Give it only this one bucket. If the storage can keep old versions or lock files, turn that on: then nobody who gets into Burgut can delete your backups either.')));
+}
+
+/** The card in Settings where an owner takes a backup of Burgut home. */
+export function downloadCard() {
+  const error = h('p', { class: 'error', role: 'alert' });
+  const take = async () => {
+    const name = await apiFile('storage/download');
+    say(`Saved as ${name}. Keep it on another computer or drive.`);
+    if (!(await api('storage')).kept) await showKey();
+  };
+  return card('Download a backup of Burgut', h('div', { class: 'pad stack' },
+    h('p', { class: 'mut' }, 'One encrypted file with everything Burgut knows: people, roles, settings, servers, apps and history. Keep it somewhere other than this server. Every owner gets an email each time one is taken.'),
+    h('p', { class: 'mut small' }, 'To open it you need the backup key: save that in your password manager. To put it back, copy the file to the server of Burgut and run: sudo burgut restore file.bgt'),
+    error, h('div', { class: 'btns' }, button('Download a backup', step(take, error), 'fill'), button('Show the backup key', step(showKey)))));
 }

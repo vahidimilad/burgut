@@ -1,5 +1,5 @@
 import { appsPage, appRow } from './apps.js';
-import { storageCard } from './care.js';
+import { downloadCard, storageCard } from './care.js';
 import { $, ago, at, banner, button, card, empty, field, h, icon, lines, many, meter, number, open, pill, ram, say, size, sure, table, tile, time } from './kit.js';
 import { commandWindow } from './shell.js';
 
@@ -44,6 +44,35 @@ export async function api(path, body) {
     if (err.message === 'fresh') {
       if (!(await confirmIt())) throw new Refused('cancelled');
       return post(path, body);
+    }
+    if (['signed_out', 'add_passkey'].includes(err.message)) { me = null; void begin(); }
+    throw err;
+  }
+}
+/** Like api(), for a step whose answer is a file: the browser saves it under the name the server gives. */
+export async function apiFile(path, body = {}) {
+  const once = async () => {
+    let r;
+    try {
+      r = await fetch(`/api/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } catch {
+      throw new Refused('offline');
+    }
+    if (!r.ok) { const answer = await r.json().catch(() => ({})); throw new Refused(answer.error ?? 'server'); }
+    const name = /filename="([\w.-]+)"/.exec(r.headers.get('Content-Disposition') ?? '')?.[1] ?? 'download';
+    const url = URL.createObjectURL(await r.blob()), a = h('a', { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return name;
+  };
+  try {
+    return await once();
+  } catch (err) {
+    if (err.message === 'fresh') {
+      if (!(await confirmIt())) throw new Refused('cancelled');
+      return once();
     }
     if (['signed_out', 'add_passkey'].includes(err.message)) { me = null; void begin(); }
     throw err;
@@ -626,6 +655,7 @@ async function settingsPage() {
         h('div', { class: 'two' }, field('Mail server', host), field('Port', port)), h('div', { class: 'two' }, field('User', user), field('Password', password)), field('Sender’s address', from), error,
         h('div', { class: 'btns' }, owner() ? h('button', { class: 'btn fill' }, 'Save and send a test') : null, m.host && owner() ? button('Stop sending email', step(stop), 'bad') : null))),
       storage,
+      owner() ? downloadCard() : null,
       card('Address', h('div', { class: 'pad stack' }, h('p', {}, location.origin),
         h('p', { class: 'mut small' }, 'To move Burgut to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo burgut-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo burgut address new.example.com you@example.com'))),
       card('Version', h('div', { class: 'pad stack' }, h('p', {}, `Burgut ${me.version ?? ''}`),

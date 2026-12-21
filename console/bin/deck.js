@@ -13,7 +13,7 @@ import { readAddress } from '../src/address.js';
 import { createKeys } from '../src/crypto.js';
 import { cleanEmail } from '../src/limits.js';
 import { createSettings } from '../src/settings.js';
-import { copyWithSecret, lock, openKey, takeSecret, unlock } from '../src/storage.js';
+import { COPY, copyWithSecret, lock, openKey, takeSecret, unlock } from '../src/storage.js';
 import { openStore } from '../src/store.js';
 
 const [what, typed] = process.argv.slice(2);
@@ -66,7 +66,8 @@ if (what === 'restore') {
       if (found) out.write(b); else if (at >= 0) { found = true; out.write(b.subarray(at + 1)); }
     }
     await new Promise((r) => out.end(r));
-    await unlock(locked, plain, key.trim(), typed);
+    // A browser may save a second download as "name (1).bgt": then only the decryption and the database check judge it.
+    await unlock(locked, plain, key.trim(), COPY.test(typed ?? '') ? typed : undefined);
     const secret = takeSecret(plain); // also checks that it is a whole Burgut
     const s = openStore(plain);
     for (const table of ['staff_sessions', 'invites', 'sign_codes', 'sign_links']) s.run(`DELETE FROM ${table}`); // what was open then does not open again
