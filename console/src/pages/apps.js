@@ -1,5 +1,5 @@
 /** The Apps pages: what is online, how it does, and putting something online. */
-import { api, graphs, heading, logsOf, owner, percent, post, redraw, restart, run, serviceCharts, servicePill, step } from './deck.js';
+import { api, can, graphs, heading, logsOf, percent, post, redraw, restart, run, serviceCharts, servicePill, step } from './deck.js';
 import { careOf } from './care.js';
 import { ago, at, banner, button, card, empty, field, h, lines, many, meter, number, open, pill, ram, say, sure, table, tile } from './kit.js';
 
@@ -21,7 +21,7 @@ export async function appsPage(id, more) {
   const draw = ({ apps }) => h('section', { class: 'card' }, apps.length ? h('div', { class: 'rows' }, apps.map(appRow)) : empty('No apps yet. An app is a website or service packed as a Docker image.'));
   const box = h('div', {}, draw(await api('apps')));
   return {
-    body: [heading('Apps', ...(owner() ? [h('a', { class: 'btn', href: '#apps/new/compose' }, 'From a Compose file'), h('a', { class: 'btn fill', href: '#apps/new' }, 'Add an app')] : [])), box],
+    body: [heading('Apps', ...(can('apps', 'add') ? [h('a', { class: 'btn', href: '#apps/new/compose' }, 'From a Compose file'), h('a', { class: 'btn fill', href: '#apps/new' }, 'Add an app')] : [])), box],
     again: async () => box.replaceChildren(draw(await post('apps', { quiet: true }))),
   };
 }
@@ -133,7 +133,7 @@ async function composePage(all) {
 
 async function appPage(id) {
   let a = await api('app', { id }), dns = null;
-  const may = (what) => owner() && a.may.includes(what) && !a.silent;
+  const may = (what) => can('apps', 'edit') && a.may.includes(what) && !a.silent;
   const act = (path, body, text) => step(async () => { await api(path, { id, ...body }); if (text) say(text); await redraw(); });
   const goBack = (r) => step(async () => {
     if (!(await sure(`Go back to release ${r.n}?`, `The app becomes again exactly what it was then: image, addresses and settings. Files in its kept folders do not change.`, 'Go back', false))) return;
@@ -153,7 +153,7 @@ async function appPage(id) {
   const top = h('div', { class: 'stack' }), head = h('div', {}), list = h('div', {});
   const draw = () => {
     const [last, before] = a.releases, limit = a.running.reduce((n, c) => n + c.limit, 0), memory = a.running.reduce((n, c) => n + c.memory, 0), busy = working(a);
-    head.replaceChildren(heading(a.name, appPill(a)), h('p', { class: 'under mut' }, a.image, ' on ', h('a', { href: `#servers/${a.server}` }, a.on)));
+    head.replaceChildren(heading(a.name, appPill(a)), h('p', { class: 'under mut' }, a.image, ' on ', can('servers') ? h('a', { href: `#servers/${a.server}` }, a.on) : a.on));
     top.replaceChildren(...[
       busy ? banner(`Release ${last.n}: ${STEPS[last.state]}…`, before ? 'The release before stays online until this one works.' : null, 'blu', 'info') : null,
       last.state === 'failed' ? h('div', { class: 'ban' }, h('div', { class: 'm stack' }, h('div', { class: 't' }, `Release ${last.n} did not work${a.live === null ? '' : `. Release ${a.live} is still the one that runs`}`),
@@ -161,8 +161,8 @@ async function appPage(id) {
       a.live !== null && a.copies && a.works < a.copies && !busy && !a.silent ? banner(a.works ? `Only ${a.works} of ${a.copies} copies work` : 'It is offline', a.may.includes('logs') ? 'Look at its log below.' : null) : null,
       h('div', { class: 'tiles' }, tile('Visits in 24 hours', a.day.n), tile('Failed in 24 hours', a.day.n ? percent(a.day.bad / a.day.n) : '–', many(a.day.bad, 'answer')),
         tile('Copies that work', `${a.works} of ${a.copies}`), tile('Memory', memory ? ram(memory) : '–', limit ? `of ${ram(limit)}` : null, limit ? meter(memory / limit, 0.92) : null)),
-      a.running.length ? card('Copies', h('div', { class: 'rows' }, a.running.map((c) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, h('a', { href: `#servers/${a.server}/${encodeURIComponent(c.name)}` }, c.name)), h('div', { class: 'd' }, c.state === 'running' ? `Processor ${percent(c.busy)} · ${ram(c.memory)} · for ${ago(c.since)}${c.restarts ? ` · ${many(c.restarts, 'restart')}` : ''}` : `for ${ago(c.since)}`)), servicePill(c),
-        may('logs') ? button('Log', step(() => logsOf(a.server, c.name))) : null, may('restart') ? button(c.state === 'exited' ? 'Start' : 'Restart', step(() => restart(a.server, c.name, c.state === 'exited'))) : null)))) : null,
+      a.running.length ? card('Copies', h('div', { class: 'rows' }, a.running.map((c) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, can('servers') ? h('a', { href: `#servers/${a.server}/${encodeURIComponent(c.name)}` }, c.name) : c.name), h('div', { class: 'd' }, c.state === 'running' ? `Processor ${percent(c.busy)} · ${ram(c.memory)} · for ${ago(c.since)}${c.restarts ? ` · ${many(c.restarts, 'restart')}` : ''}` : `for ${ago(c.since)}`)), servicePill(c),
+        may('logs') && can('logs') ? button('Log', step(() => logsOf(a.server, c.name))) : null, may('restart') && can('servers', 'edit') ? button(c.state === 'exited' ? 'Start' : 'Restart', step(() => restart(a.server, c.name, c.state === 'exited'))) : null)))) : null,
     ].filter(Boolean));
     list.replaceChildren(card('Releases', table(['Release', 'State', 'When', ''], a.releases.map((r) => h('tr', {}, h('td', {}, h('div', { class: 't' }, `${r.n}${r.back ? `, the same as ${r.back}` : r.files ? `, files of ${at(r.files)}` : ''}`), h('div', { class: 'd' }, r.image)),
       h('td', {}, r.state === 'live' ? pill('Runs now', 'grn', 'ok') : r.state === 'failed' ? pill('Did not work', 'red', 'bad') : r.state === 'old' ? pill('Earlier') : pill(STEPS[r.state], 'blu')), h('td', {}, at(r.at)),
@@ -183,7 +183,7 @@ async function appPage(id) {
       h('p', { class: 'mut small' }, 'Remove other A and AAAA records with the same name. At Cloudflare choose “DNS only” (the grey cloud). HTTPS comes by itself as soon as the address leads here; ports 80 and 443 of the server must be open.')) : null));
   };
   const checkDns = async () => { dns = await api('app/dns', { id }); drawDns(); };
-  if (owner()) { drawDns(); if (a.spec.domains.length) void checkDns().catch(() => undefined); }
+  if (can('apps', 'edit')) { drawDns(); if (a.spec.domains.length) void checkDns().catch(() => undefined); }
 
   const whole = (v) => (Number.isInteger(v) ? number(v) : v < 10 ? v.toFixed(1) : number(Math.round(v))), ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? Number(v.toFixed(1)) : number(Math.round(v))} ms`);
   const g = graphs('app/history', id, (x) => {
@@ -195,13 +195,13 @@ async function appPage(id) {
     ] : []), ...serviceCharts(x, a.running.reduce((n, c) => n + c.limit, 0))];
   });
   await g.start();
-  const care = await careOf({ id, name: a.name, busy: () => working(a) }, () => may('publish') && a.live !== null, redraw);
+  const care = can('backups') || can('jobs') ? await careOf({ id, name: a.name, busy: () => working(a) }, () => a.may.includes('publish') && !a.silent && a.live !== null, redraw) : { part: null, busy: () => false, again: async () => undefined };
 
   return {
     body: [back('#apps', 'Apps'), head,
       h('div', { class: 'stack' },
-        owner() ? h('div', { class: 'btns' }, may('publish') ? [h('a', { class: 'btn fill', href: `#apps/${id}/change` }, 'Change'), button('Update to the newest image', act('apps/update', {}))] : null, button('Remove', remove, 'bad')) : null,
-        owner() && !a.silent && !a.may.includes('publish') ? banner('This server no longer lets Burgut change apps', `Run on it: ${ALLOW}`, 'blu', 'info') : null,
+        h('div', { class: 'btns' }, may('publish') ? [h('a', { class: 'btn fill', href: `#apps/${id}/change` }, 'Change'), button('Update to the newest image', act('apps/update', {}))] : null, can('apps', 'delete') ? button('Remove', remove, 'bad') : null),
+        can('apps', 'edit') && !a.silent && !a.may.includes('publish') ? banner('This server no longer lets Burgut change apps', `Run on it: ${ALLOW}`, 'blu', 'info') : null,
         top, places, care.part, list, g.parts, h('p', { class: 'mut small' }, 'Visits are only counted. Nobody writes down who came or what they opened.'),
         a.near.length ? h('p', { class: 'mut small' }, `It can reach ${a.near.map((n) => `${n.name} as “${n.alias}”`).join(', ')}, and they reach it as “${a.alias}”.`) : null)],
     again: async () => { a = { ...a, ...(await post('app', { id, quiet: true })) }; draw(); await care.again(); await g.again(); },

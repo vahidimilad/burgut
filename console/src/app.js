@@ -11,6 +11,7 @@ import { createLimiter, networkOf } from './limits.js';
 import { createMail } from './mail.js';
 import { createNonces } from './nonces.js';
 import { createProblems } from './problems.js';
+import { createRoles } from './roles.js';
 import { createServers } from './servers.js';
 import { createMailRoutes, createSettings } from './settings.js';
 import { createShell } from './shell.js';
@@ -28,13 +29,14 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const settings = createSettings({ store, keys });
   const mail = createMail({ settings, make: makeTransport });
 
-  /** Emails the owners. */
-  async function tell(subject, text) {
-    for (const to of access.owners()) {
-      await mail.send(to, `Burgut: ${subject}`, `${text}\n\nOpen Burgut: ${origin}\n`).catch((err) => console.error(`email not sent: ${err?.code ?? err?.name ?? 'error'}`));
+  /** Emails the owners; with `to` ({ area, about }) everyone whose role covers it and who wants alarm emails. */
+  async function tell(subject, text, to) {
+    for (const email of to ? access.recipients(to) : access.owners()) {
+      await mail.send(email, `Burgut: ${subject}`, `${text}\n\nOpen Burgut: ${origin}\n`).catch((err) => console.error(`email not sent: ${err?.code ?? err?.name ?? 'error'}`));
     }
   }
   const note = (staff, what, about) => access.note(staff, what, about);
+  const roles = createRoles({ store, now, note });
   const problems = createProblems({ store, now, allow, tell });
   const errors = createErrors({ store, now, tell, note });
   const shell = createShell({
@@ -51,12 +53,12 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const sites = createSites({ store, now, problems, note, fetchImpl, lookup });
   const sender = createMailRoutes({ settings, mail, note, emailOf: (s) => keys.open(s.email, `staff:${s.staff}`) });
   const access = createAccess({
-    store, keys, now, origin, allow, nonces, tell,
+    store, keys, now, origin, allow, nonces, tell, roles, mail: { ready: () => !!settings.read('mail'), send: (to, subject, text) => mail.send(to, subject, text) },
     more: {
       ...servers.routes, ...errors.routes, ...sites.routes, ...apps.routes, ...care.routes, ...storage.routes, ...shell.routes,
-      overview: { who: 'all', run: (_, s) => ok({ errors: s.role === 'owner' ? errors.open() : 0, problems: problems.list(s.role === 'owner'), servers: servers.all(), sites: sites.all(), apps: apps.all(), mail: !settings.read('mail') ? 'none' : mail.failed() ? 'failed' : 'ok' }) },
+      overview: { who: 'all', run: (_, s) => ok({ errors: errors.open(s), problems: problems.list(s), servers: servers.all(s), sites: s.may('alarms', 'read') ? sites.all() : [], apps: apps.all(s), mail: !settings.read('mail') ? 'none' : mail.failed() ? 'failed' : 'ok' }) },
       about: { who: 'all', run: () => ok(VERSIONS) },
-      mail: { who: 'owner', run: sender.read },
+      mail: { who: 'all', run: sender.read },
       'mail/save': { who: 'owner', fresh: true, run: sender.save },
       'mail/remove': { who: 'owner', fresh: true, run: sender.remove },
     },
@@ -79,7 +81,7 @@ export function createApp({ store, keys, origin, now = () => Date.now(), makeTra
   const MOST = { '/helper/report': 400_000, '/helper/done': 400_000, '/helper/shell/out': 400_000, '/helper/storage': 130_000, '/api/apps/save': 130_000, '/api/apps/compose': 130_000 };
   const STRANGER = 4_000, NEW_PASSKEY = 8_000; // a new passkey can carry a large key, such as RSA from Windows Hello
   function room({ path, auth, cookies }) {
-    const helper = path.startsWith('/helper/') && servers.knows(auth), owner = !helper && access.isOwner(cookies);
+    const helper = path.startsWith('/helper/') && servers.knows(auth), owner = !helper && path.startsWith('/api/') && access.mayBig(cookies, path.slice(5));
     if ((helper || owner) && Object.hasOwn(MOST, path) && path.startsWith('/helper/') === helper) return { most: MOST[path], known: true };
     if (helper || owner || access.isStaff(cookies)) return { most: 16_000, known: true };
     return { most: path === '/api/invite' ? NEW_PASSKEY : STRANGER, known: false };

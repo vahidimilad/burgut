@@ -159,7 +159,7 @@ export function createStorage({ settings, now, problems, note, copy, secret, wor
   }
 
   const routes = {
-    storage: { who: 'owner', run: () => { const s = read(), me = settings.read('self-backup'); return ok({ url: s?.url ?? null, bucket: s?.bucket, region: s?.region, user: s?.user, kept: kept(), self: me?.good ?? null, text: me?.text ?? null }); } },
+    storage: { who: 'all', run: () => { const s = read(), me = settings.read('self-backup'); return ok({ url: s?.url ?? null, bucket: s?.bucket, region: s?.region, user: s?.user, kept: kept(), self: me?.good ?? null, text: me?.text ?? null }); } },
     /** Kept only after a file went there, came back and was deleted. */
     'storage/save': { who: 'owner', fresh: true, run: async (body, who) => {
       const { bad, ...next } = cleanPlace(body, read());

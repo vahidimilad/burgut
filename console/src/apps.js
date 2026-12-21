@@ -101,12 +101,14 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
       works: copiesOf(app, server.report).filter((s) => s.state === 'running' && s.health !== 'unhealthy').length, last: { n: last.n, state: last.state }, day,
     };
   }
-  const all = () => store.all('SELECT * FROM apps ORDER BY name').map(card);
+  /** With `s`, only the apps their role covers. */
+  const all = (s) => store.all('SELECT * FROM apps ORDER BY name').filter((a) => !s || s.may('apps', 'read', { app: a.id })).map(card);
   const steps = (id) => store.all('SELECT r.n, r.state, r.text, r.at, r.done_at AS doneAt, r.back, r.files, r.spec, r.app FROM releases r WHERE r.app = ? ORDER BY r.n DESC', id).map(({ spec, app, ...r }) => ({ ...r, text: keys.open(r.text, `why:${app}:${r.n}`), image: specOf({ app, n: r.n, spec }).image }));
   function one({ id }, s) {
     const app = find(id);
     if (!app) return no(404, 'gone');
-    const owner = s.role === 'owner', spec = showSpec(specOf(lastOf(app.id))), report = serverOf(app.server).report;
+    // What it is made of, and why a release failed, can hold secrets and lines of its log: for who may change it.
+    const owner = s.may('apps', 'edit', { app: app.id }), spec = showSpec(specOf(lastOf(app.id))), report = serverOf(app.server).report;
     return ok({
       ...card(app), group: app.grp, alias: app.alias, near: store.all('SELECT name, alias FROM apps WHERE server = ? AND grp = ? AND id <> ?', app.server, app.grp, app.id),
       releases: steps(app.id).map((r) => (owner ? r : { ...r, text: '' })), spec: owner ? spec : null, may: report?.allow ?? [],
@@ -229,15 +231,15 @@ export function createApps({ store, keys, now, origin, note, ask, serverOf, reso
     },
     tidy: () => tidyHistory(store, 'visits', now()),
     routes: {
-      apps: { who: 'all', run: () => ok({ apps: all() }) },
+      apps: { who: 'all', run: (_, s) => ok({ apps: all(s) }) },
       app: { who: 'all', run: one },
       'app/history': { who: 'all', run: history },
-      'app/dns': { who: 'owner', run: dns },
-      'apps/compose': { who: 'owner', run: inWords(({ text, name }) => ok(readCompose(text, name))) },
-      'apps/save': { who: 'owner', fresh: true, run: inWords(save) },
-      'apps/update': { who: 'owner', fresh: true, run: update },
-      'apps/back': { who: 'owner', fresh: true, run: back },
-      'apps/remove': { who: 'owner', fresh: true, run: remove },
+      'app/dns': { who: 'all', run: dns },
+      'apps/compose': { who: 'all', run: inWords(({ text, name }) => ok(readCompose(text, name))) },
+      'apps/save': { who: 'all', fresh: true, run: inWords(save) },
+      'apps/update': { who: 'all', fresh: true, run: update },
+      'apps/back': { who: 'all', fresh: true, run: back },
+      'apps/remove': { who: 'all', fresh: true, run: remove },
     },
   };
 }

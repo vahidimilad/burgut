@@ -17,7 +17,11 @@ import /etc/caddy/sites/*.caddy
 	request_body {
 		max_size 400KB
 	}
-	reverse_proxy burgut-console:8790
+	# Which of Caddy's addresses the request came in on. Apps reach Caddy on their own networks, and the console
+	# refuses those: an app must not reach Burgut by naming its address.
+	reverse_proxy burgut-console:8790 {
+		header_up X-Burgut-Door {http.request.local.host}
+	}
 	handle_errors {
 		respond "Burgut does not answer." {err.status_code}
 	}

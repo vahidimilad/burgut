@@ -7,9 +7,19 @@ CREATE TABLE IF NOT EXISTS staff (
   id TEXT PRIMARY KEY,
   email_find TEXT NOT NULL UNIQUE,
   email BLOB NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('owner', 'viewer')),
+  role TEXT NOT NULL,                 -- 'owner', or the id of a role
   added_at INTEGER NOT NULL,
-  gone INTEGER NOT NULL DEFAULT 0     -- removed, kept only so the action log can name them
+  gone INTEGER NOT NULL DEFAULT 0,    -- removed, kept only so the action log can name them
+  alarms INTEGER NOT NULL DEFAULT 1,  -- gets alarm emails about what the role covers
+  password TEXT                       -- scrypt hash; empty: passkeys only
+) STRICT;
+CREATE TABLE IF NOT EXISTS roles (     -- what people who are not owners may do, and where
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  rights TEXT NOT NULL,               -- { area: [read, add, edit, delete] }, as JSON
+  servers TEXT NOT NULL,              -- "all", or a list of server ids, as JSON
+  apps TEXT NOT NULL,                 -- "all" (on those servers), or a list of app ids, as JSON
+  added_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS passkeys (
   id TEXT PRIMARY KEY,
@@ -32,11 +42,26 @@ CREATE TABLE IF NOT EXISTS staff_sessions (
   fresh_at INTEGER NOT NULL,          -- last time a passkey was used
   limited INTEGER NOT NULL DEFAULT 0  -- came in with a recovery code: may only add a passkey
 ) STRICT;
+CREATE TABLE IF NOT EXISTS sign_codes ( -- six numbers sent by email after a right password; 10 minutes, 5 tries
+  id TEXT PRIMARY KEY,                -- hash of the ticket the browser holds
+  staff TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  use TEXT NOT NULL,                  -- 'login', or 'again ' and the session
+  code TEXT NOT NULL,                 -- keyed hash
+  at INTEGER NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS sign_links ( -- links sent by email: a new password, or a new email address; each works once
+  token TEXT PRIMARY KEY,             -- hash
+  staff TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  use TEXT NOT NULL CHECK (use IN ('password', 'email')),
+  email BLOB,                         -- the new address, sealed
+  at INTEGER NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS invites (
   token TEXT PRIMARY KEY,
   email_find TEXT NOT NULL UNIQUE,
   email BLOB NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('owner', 'viewer')),
+  role TEXT NOT NULL,                 -- 'owner', or the id of a role
   by TEXT,                            -- the owner who made it; empty when made on the server
   at INTEGER NOT NULL
 ) STRICT;
@@ -222,12 +247,43 @@ CREATE TABLE IF NOT EXISTS problems (
 ) STRICT;
 `;
 
+/** What viewers could do before there were roles: see servers, apps, their backups and jobs, and websites. */
+export const VIEWER = { servers: ['read'], apps: ['read'], backups: ['read'], jobs: ['read'], alarms: ['read'] };
+
+/**
+ * Version 1 brought roles. The old tables allowed only "owner" and "viewer" as a role; they are made again without that
+ * rule, and viewers keep what they could do, as the role "Viewer". Runs once, before the schema.
+ */
+function roles(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 1) return;
+  const old = (table) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? '';
+  const redo = ['staff', 'invites'].filter((t) => old(t).includes('CHECK (role IN'));
+  db.exec('PRAGMA foreign_keys = OFF'); // else dropping the old table would delete everyone's passkeys
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const t of redo) {
+      const sql = old(t).replace(/CHECK \(role IN \('owner', 'viewer'\)\)/, '').replace(/CREATE TABLE "?\w+"?/, `CREATE TABLE ${t}_new`);
+      db.exec(sql);
+      db.exec(`INSERT INTO ${t}_new SELECT * FROM ${t}; DROP TABLE ${t}; ALTER TABLE ${t}_new RENAME TO ${t};`);
+    }
+    db.exec(SCHEMA);
+    db.prepare("INSERT OR IGNORE INTO roles (id, name, rights, servers, apps, added_at) VALUES ('viewer', 'Viewer', ?, '\"all\"', '\"all\"', ?)").run(JSON.stringify(VIEWER), Date.now());
+    db.exec('PRAGMA user_version = 1; COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
 export function openStore(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA busy_timeout = 5000;');
+  roles(db);
   db.exec(SCHEMA);
   // Columns that came after the first version of a table.
-  for (const [table, column, kind] of [['releases', 'files', 'INTEGER'], ['backups', 'links', 'INTEGER NOT NULL DEFAULT 0'], ['backups', 'sent', 'INTEGER NOT NULL DEFAULT 0'], ['problems', 'plain', 'TEXT']]) {
+  for (const [table, column, kind] of [['releases', 'files', 'INTEGER'], ['backups', 'links', 'INTEGER NOT NULL DEFAULT 0'], ['backups', 'sent', 'INTEGER NOT NULL DEFAULT 0'], ['problems', 'plain', 'TEXT'], ['staff', 'alarms', 'INTEGER NOT NULL DEFAULT 1'], ['staff', 'password', 'TEXT']]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${kind}`);
   }
   const ready = new Map();

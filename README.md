@@ -5,7 +5,7 @@
 - **Watch:** processor, memory, disk and network for 30 days, services, logs and log search, errors found in logs, alarms by email, and a check every minute that your websites answer.
 - **Publish:** apps from a Docker image or a Compose file, with HTTPS, secret settings, several copies, safe updates and going back with one click.
 - **Care:** encrypted backups with tested restore to any S3 storage, timed jobs, and a command window when you want one.
-- **Safe by design:** passkeys only. The helper on each server opens no port and does only what that server allows, so even a stolen Burgut account cannot do more there. See [how](docs/security.md).
+- **Safe by design:** passkeys, or a password with a code by email; roles per server and app. The helper on each server opens no port and does only what that server allows, so even a stolen Burgut account cannot do more there. See [how](docs/security.md).
 - **Small:** about 100 MB of memory. Nothing is locked or paid.
 
 ## Install
@@ -27,6 +27,7 @@ Then open the link it shows and make a passkey. [The install guide](docs/install
 | [Apps and timed jobs](docs/apps.md) | Put a Docker image or Compose file online, update, go back |
 | [Backups](docs/backups.md) | Plans, storage, restore, opening a backup by hand |
 | [Care for Burgut](docs/care.md) | Update, back up and move Burgut itself, the command window |
+| [People and roles](docs/people.md) | Passkeys, passwords, roles, resetting someone's sign-in |
 | [Security](docs/security.md) | What each part may do, and what Burgut does not protect against |
 | [Working on Burgut](docs/development.md) | Tests, trying it locally, releases |
 

@@ -211,15 +211,17 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   // ---- For the page ----
 
   function one({ id }, s) {
-    const app = apps.find(id), owner = s.role === 'owner';
+    const app = apps.find(id), where = { app: id };
     if (!app) return no(404, 'gone');
+    // Why a backup or run failed and the command of a job can hold secrets: for who may change them.
+    const owner = s.may('backups', 'edit', where), boss = s.may('jobs', 'edit', where);
     const p = planOf(app.id);
     return ok({
       folders: apps.live(app)?.volumes.length ?? 0, plan: p ? { when: JSON.parse(p.at), keep: p.keep, next: p.next_at } : null, away: !!storage.place('x'), kept: storage.kept(),
-      backups: store.all('SELECT * FROM backups WHERE app = ? ORDER BY at DESC, rowid DESC LIMIT 60', app.id).map((b) => ({ id: b.id, at: b.at, state: b.state, why: b.why, bytes: b.bytes, files: b.files, size: b.size, still: b.still, away: !!b.away, looked: !!b.looked, text: owner ? open('backup', b.id, b.text) : '' })),
-      jobs: store.all('SELECT * FROM jobs WHERE app = ? ORDER BY name', app.id).map((j) => ({
-        id: j.id, name: j.name, when: JSON.parse(j.at), active: !!j.active, next: j.next_at, ...(owner ? JSON.parse(open('job', j.id, j.spec)) : {}),
-        runs: store.all('SELECT * FROM job_runs WHERE job = ? ORDER BY at DESC, rowid DESC LIMIT ?', j.id, RUNS).map((r) => ({ id: r.id, at: r.at, doneAt: r.done_at, state: r.state, why: r.why, text: owner ? open('run', r.id, r.text) : '' })),
+      backups: !s.may('backups', 'read', where) ? [] : store.all('SELECT * FROM backups WHERE app = ? ORDER BY at DESC, rowid DESC LIMIT 60', app.id).map((b) => ({ id: b.id, at: b.at, state: b.state, why: b.why, bytes: b.bytes, files: b.files, size: b.size, still: b.still, away: !!b.away, looked: !!b.looked, text: owner ? open('backup', b.id, b.text) : '' })),
+      jobs: !s.may('jobs', 'read', where) ? [] : store.all('SELECT * FROM jobs WHERE app = ? ORDER BY name', app.id).map((j) => ({
+        id: j.id, name: j.name, when: JSON.parse(j.at), active: !!j.active, next: j.next_at, ...(boss ? JSON.parse(open('job', j.id, j.spec)) : {}),
+        runs: store.all('SELECT * FROM job_runs WHERE job = ? ORDER BY at DESC, rowid DESC LIMIT ?', j.id, RUNS).map((r) => ({ id: r.id, at: r.at, doneAt: r.done_at, state: r.state, why: r.why, text: boss ? open('run', r.id, r.text) : '' })),
       })),
     });
   }
@@ -235,7 +237,7 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
   };
   const routes = {
     'app/care': { who: 'all', run: one },
-    'backups/plan': { who: 'owner', fresh: true, run: withApp((app, { when, keep }, s) => {
+    'backups/plan': { who: 'all', fresh: true, run: withApp((app, { when, keep }, s) => {
       if (when === null) {
         store.run('DELETE FROM backup_plans WHERE app = ?', app.id);
         note(s.staff, `turned off the backups of ${app.name}`, app.id);
@@ -249,13 +251,13 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       note(s.staff, `set the backups of ${app.name}`, app.id);
       return ok();
     }) },
-    'backups/now': { who: 'owner', fresh: true, run: withApp(async (app, _, s) => {
+    'backups/now': { who: 'all', fresh: true, run: withApp(async (app, _, s) => {
       if (runningCopy(app.id)) return no(409, 'care_busy');
       note(s.staff, `backed up ${app.name}`, app.id);
       return ok({ backup: await backup(app, 'hand') });
     }) },
     /** Puts the files back as a new release, so the app goes on as it was when that does not work. */
-    'backups/restore': { who: 'owner', fresh: true, run: withApp(async (app, { backup: which }, s) => {
+    'backups/restore': { who: 'all', fresh: true, run: withApp(async (app, { backup: which }, s) => {
       const b = store.get("SELECT * FROM backups WHERE id = ? AND app = ? AND state = 'good'", String(which), app.id), spec = apps.live(app);
       if (!b || !spec) return no(404, 'gone');
       if (apps.busy(app.id) || runningCopy(app.id)) return no(409, 'busy');
@@ -263,7 +265,7 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       const before = newCopy(app, 'restore');
       return apps.start(app, spec, s, { name: b.name, id: before, key: keyOf(app), away: !!placeOf(app) }, b.at, () => store.run('DELETE FROM backups WHERE id = ?', before));
     }) },
-    'jobs/save': { who: 'owner', fresh: true, run: withApp((app, { job, name, when, active, ...typed }, s) => {
+    'jobs/save': { who: 'all', fresh: true, run: withApp((app, { job, name, when, active, ...typed }, s) => {
       const old = job ? store.get('SELECT * FROM jobs WHERE id = ? AND app = ?', String(job), app.id) : null;
       if (job && !old) return no(404, 'gone');
       const spec = cleanJob(typed, old ? old.name : name), w = cleanWhen(when);
@@ -276,14 +278,14 @@ export function createCare({ store, keys, now, note, ask, storage, apps }) {
       note(s.staff, `${old ? 'changed' : 'added'} the job ${old?.name ?? name} of ${app.name}`, app.id);
       return ok({ job: id });
     }) },
-    'jobs/run': { who: 'owner', fresh: true, run: withApp(async (app, { job }, s) => {
+    'jobs/run': { who: 'all', fresh: true, run: withApp(async (app, { job }, s) => {
       const j = store.get('SELECT * FROM jobs WHERE id = ? AND app = ?', String(job), app.id);
       if (!j) return no(404, 'gone');
       if (runningJob(j.id)) return no(409, 'care_busy');
       note(s.staff, `ran the job ${j.name} of ${app.name}`, app.id);
       return ok({ run: await work(j, app, 'hand') });
     }) },
-    'jobs/remove': { who: 'owner', fresh: true, run: withApp((app, { job }, s) => {
+    'jobs/remove': { who: 'all', fresh: true, run: withApp((app, { job }, s) => {
       const j = store.get('SELECT * FROM jobs WHERE id = ? AND app = ?', String(job), app.id);
       if (!j) return no(404, 'gone');
       store.run('DELETE FROM jobs WHERE id = ?', j.id);

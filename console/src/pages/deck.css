@@ -178,7 +178,9 @@ h3 { font-size: 14.5px; font-weight: 600; margin-top: 6px; }
 .lines { display: grid; gap: 10px; } .lines:empty { display: none; }
 .line { display: flex; gap: 8px; align-items: center; } .line > input { flex: 1 1 0; min-width: 0; }
 .tick { display: flex; align-items: center; gap: 8px; color: var(--mut); font-size: 14px; }
-input[type="checkbox"] { width: 18px; min-height: 18px; height: 18px; flex: none; accent-color: var(--acc); }
+input[type="checkbox"], input[type="radio"] { width: 18px; min-height: 18px; height: 18px; flex: none; accent-color: var(--acc); }
+fieldset { border: 1px solid var(--line, #e3e6ea); border-radius: 10px; padding: 10px 14px; margin: 0; }
+legend { font-size: 14px; padding: 0 4px; }
 .inner { padding-top: 12px; }
 textarea.code { font: 13.5px/1.5 Consolas, "Roboto Mono", monospace; }
 .ban ul { padding-left: 18px; }

@@ -1,5 +1,13 @@
 # Changes
 
+## v0.6.0
+
+- **Roles:** owners, and roles the team makes, each saying what its people may see, add, change and remove in each area, on all or chosen servers and apps. Lists show only what a role covers. Old viewers keep what they had, as the role "Viewer". Alarm emails go to everyone whose role covers what broke, and each person can turn them off.
+- **Passwords:** when Burgut can send email, anyone can sign in with a password and six numbers sent by email, join with a password, and choose a new password with an emailed link when they forgot it. A password and a new code also count as the check before serious steps.
+- **People:** change your own email address (with a link to the new one), and reset someone's sign-in, which ends their passkeys, password and sessions and emails a new invitation to them only.
+- **Settings:** only owners change the email sender and the storage for backups; roles can see them.
+- **Safety:** apps on Burgut's own server cannot reach Burgut through Caddy. `burgut update` restarts Caddy so a changed Caddyfile counts.
+
 ## v0.5.0
 
 The first public version.

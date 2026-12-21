@@ -23,12 +23,16 @@ export function createProblems({ store, now, allow, tell }) {
         return { fresh: due, over: gone.filter((p) => p.told) };
       });
       const lines = (all) => [...new Set(all)].join('\n'); // plain texts of several services are the same
-      if (fresh.length) void tell(`Problem with ${name}`, lines(fresh.map((f) => `- ${f.plain ?? f.text}`)));
-      if (over.length) void tell(`Solved: ${name}`, lines(over.map((p) => `- Over: ${p.plain ?? p.text}`)));
+      if (fresh.length) void tell(`Problem with ${name}`, lines(fresh.map((f) => `- ${f.plain ?? f.text}`)), { area: 'alarms', about });
+      if (over.length) void tell(`Solved: ${name}`, lines(over.map((p) => `- Over: ${p.plain ?? p.text}`)), { area: 'alarms', about });
     },
     of: (about) => store.all('SELECT * FROM problems WHERE about = ?', about),
     forget: (about) => store.run('DELETE FROM problems WHERE about = ?', about),
-    /** Viewers get the plain text, and not the id: it can hold the name of a service. */
-    list: (owner) => store.all('SELECT id, about, text, plain, since FROM problems ORDER BY since').map(({ id, text, plain, ...p }) => (owner ? { id, ...p, text } : { ...p, text: plain ?? text })),
+    /**
+     * What `s` may see: problems of the servers their role covers, of websites with alarms, and of Burgut itself with
+     * settings. Who may not read that server's logs gets the plain text, and not the id: it can hold the name of a service.
+     */
+    list: (s) => store.all("SELECT p.id, p.about, p.text, p.plain, p.since, (SELECT 1 FROM servers WHERE id = p.about) server FROM problems p ORDER BY since").filter((p) => (p.server ? s.may('servers', 'read', { server: p.about }) : p.about === 'burgut' ? s.may('settings', 'read') : s.may('alarms', 'read')))
+      .map(({ id, text, plain, server, ...p }) => (s.owner || (server && s.may('logs', 'read', { server: p.about })) ? { id, ...p, text } : { ...p, text: plain ?? text })),
   };
 }

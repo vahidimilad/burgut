@@ -5,7 +5,8 @@ import { commandWindow } from './shell.js';
 
 const WORDS = {
   offline: 'No connection. Try again.', passkey: 'That passkey did not work. Try again.', cancelled: 'No passkey was used.', recovery: 'That recovery code is not right, or it was used before.',
-  invite: 'This invitation was used or is too old. Ask for a new one.', wait: 'Too many tries. Wait 10 minutes.', role: 'Only an owner can do this.', email: 'Check the email address.',
+  invite: 'This invitation was used or is too old. Ask for a new one.', wait: 'Too many tries. Wait 10 minutes.', role: 'Your role does not allow this.', more_than_yours: 'You can give only what your own role has.', own_role: 'Nobody can change their own role.', owner: 'Owners stay owners. To change that, remove them and invite them again.', yourself: 'You cannot do this to yourself.',
+  role_used: 'People or invitations still have this role. Give them another one first.', role_taken: 'There is already a role with this name.', role_name: 'Give the role a name, other than Owner.', email: 'Check the email address.',
   gone: 'This is not there any more.', member: 'This person is already on the team.', last_passkey: 'Add another passkey first. Without one you could not sign in.',
   limit: 'Use whole numbers from 10 to 99.', search: 'Use at most 200 characters and 7 days.',
   name: 'Give it a name.', url: 'Check the address. It looks like https://example.com', url_inward: 'That address leads to the machine Burgut runs on, or to its cloud. Burgut does not ask there.', most: 'That is the most Burgut can watch.',
@@ -13,6 +14,10 @@ const WORDS = {
   care_busy: 'This is already running.',
   storage_url: 'Check the address. It looks like https://s3.example.com', storage_bucket: 'Check the name of the bucket.', storage_region: 'Check the region. It looks like ca-central-1.', storage_secret: 'Type both keys.', storage_test: 'Burgut could not write a file there and read it back, so nothing was saved.',
   shell_off: 'This server does not allow a command window.', shell_busy: 'A command window is already open on this server.', shell_long: 'This is too long.',
+  password: 'That email address and password do not fit together.', code: 'That code is not right. Check the newest email from Burgut.', code_old: 'That code is used up or too old. Start again to get a new one.',
+  no_mail: 'Burgut cannot send email yet, so passwords are off. Use a passkey.', mail_send: 'The email could not be sent. Try again in a minute.', link: 'This link was used or is too old. Ask for a new one.',
+  password_short: 'Use at least 12 characters.', password_long: 'Use at most 200 characters.', password_common: 'That password is too easy to guess. Try a few unrelated words.', password_email: 'Do not use your email address in your password.', password_twice: 'The two passwords are not the same.',
+  same_email: 'That is already your address.', email_taken: 'Someone else on the team uses that address.', not_yours: 'This link is for someone else. Sign in as that person to use it.', last_way: 'Add a passkey first. Without a password or passkey you could not sign in.', no_password: 'You have no password. Use a passkey.',
   mail_host: 'Check the mail server’s name.', mail_port: 'Check the port. Usually it is 465 or 587.', mail_from: 'Check the sender’s address.', mail_password: 'Type the password.', mail_test: 'The test email could not be sent, so nothing was saved. Check the name, port, user and password.',
 };
 export const words = (error) => WORDS[error] ?? 'Something went wrong. Try again.';
@@ -37,13 +42,61 @@ export async function api(path, body) {
     return await post(path, body);
   } catch (err) {
     if (err.message === 'fresh') {
-      await post('again', { response: await usePasskey((await post('again/start')).options) });
+      if (!(await confirmIt())) throw new Refused('cancelled');
       return post(path, body);
     }
     if (['signed_out', 'add_passkey'].includes(err.message)) { me = null; void begin(); }
     throw err;
   }
 }
+/** Before a serious step: a passkey, or the password and a code by email. True when it worked. */
+async function confirmIt() {
+  const byPasskey = async () => { await post('again', { response: await usePasskey((await post('again/start')).options) }); return true; };
+  if (!me?.password) return byPasskey();
+  return open('Confirm it is you', (close) => {
+    const error = h('p', { class: 'error', role: 'alert' });
+    return [
+      h('p', { class: 'mut' }, 'This step needs a fresh check.'),
+      me.passkeys ? button('Use a passkey', step(async () => close(await byPasskey()), error), 'fill') : null,
+      passwordAndCode({ error, start: (password) => post('again/password', { password }), finish: (ticket, code) => post('again/code', { ticket, code }), done: () => close(true), label: 'Use my password' }),
+      error, h('div', { class: 'btns' }, button('Cancel', () => close(false))),
+    ];
+  });
+}
+/** A password field, then a field for the code sent by email. */
+function passwordAndCode({ error, start, finish, done, email = null, label = 'Continue' }) {
+  const password = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '7', placeholder: '123456' });
+  let ticket = null;
+  const second = h('div', { class: 'form', hidden: true }, h('p', { class: 'mut', 'aria-live': 'polite' }), field('Code from the email', code));
+  const box = h('form', { class: 'form', novalidate: true, onsubmit: (e) => {
+    e.preventDefault();
+    void run(e.submitter, async () => {
+      if (!ticket) {
+        const r = await start(password.value, email?.value);
+        ticket = r.ticket;
+        second.hidden = false;
+        second.querySelector('p').textContent = `We sent six numbers to ${r.to}. They work for 10 minutes.`;
+        e.submitter.textContent = 'Check the code';
+        code.focus();
+        return;
+      }
+      try {
+        await finish(ticket, code.value);
+      } catch (err) {
+        if (err.message === 'code_old') { ticket = null; second.hidden = true; code.value = ''; e.submitter.textContent = label; }
+        throw err;
+      }
+      await done();
+    }, error);
+  } }, email ? field('Email', email) : null, field('Password', password), second, h('button', { class: 'btn' }, label));
+  return box;
+}
+const newPasswordFields = () => {
+  const one = h('input', { type: 'password', autocomplete: 'new-password', minlength: '12', required: true }), two = h('input', { type: 'password', autocomplete: 'new-password', required: true });
+  return { parts: [field('New password', one), field('Same password again', two), h('p', { class: 'mut small' }, 'At least 12 characters. A few unrelated words are easy to remember and hard to guess.')],
+    value: () => { if (one.value !== two.value) throw new Refused('password_twice'); return one.value; } };
+};
 export const usePasskey = (options) => navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) }).then((c) => c.toJSON(), () => { throw new Refused('cancelled'); });
 const newPasskey = (options) => navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) }).then((c) => c.toJSON(), () => { throw new Refused('cancelled'); });
 const thisDevice = () => navigator.userAgentData?.platform || (/iPhone|iPad|Mac|Android|Linux|Windows/.exec(navigator.userAgent)?.[0] ?? 'Passkey');
@@ -72,19 +125,31 @@ const showCodes = (codes) => open('Your recovery codes', (close) => [
   h('div', { class: 'btns' }, button('Print', () => print()), button('I saved them', () => close(true), 'fill')),
 ]);
 
-function signInPage() {
+async function signInPage() {
   const error = h('p', { class: 'error', role: 'alert' });
   const code = h('input', { autocomplete: 'off', spellcheck: 'false', placeholder: 'XXXX-XXXX-XXXX-XXXX' });
+  const passwords = await post('login/start').then((r) => r.password, () => false);
+  const email = h('input', { type: 'email', autocomplete: 'username', required: true });
+  const lost = h('input', { type: 'email', autocomplete: 'username', required: true });
   door('Sign in',
     h('p', { class: 'mut' }, 'Use your passkey: your fingerprint, face, PIN or security key.'),
     button('Sign in with a passkey', step(async () => {
       await post('login', { response: await usePasskey((await post('login/start')).options) });
       await begin();
     }, error), 'fill'), error,
+    passwords ? h('details', {}, h('summary', {}, 'Sign in with a password'), passwordAndCode({
+      error, email, label: 'Sign in',
+      start: (password) => post('password/login', { email: email.value, password }),
+      finish: (ticket, c) => post('password/code', { ticket, code: c }), done: () => begin(),
+    })) : null,
+    passwords ? h('details', {}, h('summary', {}, 'I forgot my password'), h('form', { class: 'form', novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      void run(e.submitter, async () => { await post('password/forgot', { email: lost.value }); say('If that address is on the team, an email with a link is on its way. The link works for 30 minutes.'); }, error);
+    } }, field('Email', lost), h('button', { class: 'btn' }, 'Send me a link'))) : null,
     h('details', {}, h('summary', {}, 'I lost my passkeys'), h('form', { class: 'form', onsubmit: (e) => {
       e.preventDefault();
       void run(e.target.querySelector('button'), async () => { await post('recover', { code: code.value }); await begin(); }, error);
-    } }, field('Recovery code', code), h('button', { class: 'btn' }, 'Use the code'), h('p', { class: 'mut small' }, 'Viewers have no codes: ask an owner for a new invitation. An owner who lost everything can run “burgut owner” on the server.'))));
+    } }, field('Recovery code', code), h('button', { class: 'btn' }, 'Use the code'), h('p', { class: 'mut small' }, 'Only owners have codes. Others can use “I forgot my password”, or ask for a new invitation. An owner who lost everything can run “burgut owner” on the server.'))));
 }
 
 function addPasskeyPage() {
@@ -97,6 +162,22 @@ function addPasskeyPage() {
     }, error), 'fill'), error, button('Sign out', step(signOut)));
 }
 
+async function resetPage(token) {
+  const error = h('p', { class: 'error', role: 'alert' });
+  let who;
+  try {
+    who = await post('password/reset/start', { token });
+  } catch (err) {
+    return door('This link does not work', h('p', { class: 'mut' }, words(err.message)), button('Sign in', () => void signInPage(), 'fill'));
+  }
+  const fields = newPasswordFields();
+  door('Choose a new password', h('p', { class: 'mut' }, `For ${who.email}. After this you are signed out everywhere, and sign in with the new password and a code sent by email.`),
+    h('form', { class: 'form', novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      void run(e.submitter, async () => { await post('password/reset', { token, password: fields.value() }); await signInPage(); say('Your new password is set. Sign in with it now.'); }, error);
+    } }, ...fields.parts, error, h('button', { class: 'btn fill' }, 'Save the password')));
+}
+
 async function invitePage(token) {
   const error = h('p', { class: 'error', role: 'alert' });
   let invite;
@@ -105,29 +186,38 @@ async function invitePage(token) {
   } catch (err) {
     return door('This link does not work', h('p', { class: 'mut' }, words(err.message)));
   }
-  door(`Join as ${invite.role === 'owner' ? 'an owner' : 'a viewer'}`,
-    h('p', { class: 'mut' }, `You are joining as ${invite.email}. There is no password: your device makes a passkey, and you open it with your fingerprint, face or PIN.`),
+  const fields = newPasswordFields();
+  door(`Join as ${invite.role === 'owner' ? 'an owner' : invite.roleName ?? 'a member'}`,
+    h('p', { class: 'mut' }, `You are joining as ${invite.email}. Your device makes a passkey, and you open it with your fingerprint, face or PIN.`),
     button('Make a passkey and join', step(async () => {
       const { options } = await post('invite/start', { token });
       const { codes } = await post('invite', { token, response: await newPasskey(options), label: thisDevice() });
       if (codes.length) await showCodes(codes);
       await begin();
-    }, error), 'fill'), error);
+    }, error), 'fill'), error,
+    invite.password ? h('details', {}, h('summary', {}, 'Use a password instead'), h('form', { class: 'form', novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      void run(e.submitter, async () => {
+        const { codes } = await post('invite/password', { token, password: fields.value() });
+        if (codes.length) await showCodes(codes);
+        await begin();
+      }, error);
+    } }, ...fields.parts, h('p', { class: 'mut small' }, 'Each time you sign in, Burgut also sends a code to this email address.'), h('button', { class: 'btn' }, 'Join with this password'))) : null);
 }
 
 async function signOut() {
   await post('leave').catch(() => undefined);
   me = null;
-  signInPage();
+  await signInPage();
 }
 
 // ---- The frame ----
 
 const PAGES = [
-  ['overview', 'Overview', overviewPage], ['servers', 'Servers', serversPage], ['apps', 'Apps', appsPage], ['errors', 'Errors', errorsPage, 'owner'], ['logs', 'Logs', logsPage, 'owner'], ['sites', 'Websites', sitesPage],
-  ['team', 'Team', teamPage, 'owner'], ['settings', 'Settings', settingsPage, 'owner'], ['me', 'Your sign-in', mePage],
+  ['overview', 'Overview', overviewPage], ['servers', 'Servers', serversPage, 'servers'], ['apps', 'Apps', appsPage, 'apps'], ['errors', 'Errors', errorsPage, 'logs'], ['logs', 'Logs', logsPage, 'logs'], ['sites', 'Websites', sitesPage, 'alarms'],
+  ['team', 'Team', teamPage, 'team'], ['settings', 'Settings', settingsPage, 'settings'], ['me', 'Your sign-in', mePage],
 ];
-const mine = () => PAGES.filter((p) => !p[3] || p[3] === me.role);
+const mine = () => PAGES.filter((p) => !p[3] || can(p[3]));
 const place = () => {
   const [name, id, more] = location.hash.slice(1).split('/');
   return { page: mine().find((p) => p[0] === name) ?? PAGES[0], id, more: more && decodeURIComponent(more) };
@@ -163,19 +253,26 @@ export const redraw = () => go();
 export const heading = (title, ...more) => h('div', { class: 'head' }, h('h1', {}, title), ...more);
 
 async function begin() {
-  const token = /^#invite=([\w-]{43})$/.exec(location.hash)?.[1];
-  if (location.hash.startsWith('#invite=')) history.replaceState(null, '', '/'); // the link must not stay in the history
-  if (token) return invitePage(token);
+  const [, kind, token] = /^#(invite|reset|email)=([\w-]{43})$/.exec(location.hash) ?? [];
+  if (/^#(invite|reset|email)=/.test(location.hash)) history.replaceState(null, '', '/'); // the link must not stay in the history
+  if (kind === 'invite') return invitePage(token);
+  if (kind === 'reset') return resetPage(token);
+  if (kind === 'email') sessionStorage.setItem('burgut-email', token); // used once signed in
   try {
     me = { ...(await post('me')), ...(await post('about').catch(() => ({}))) };
   } catch {
     return signInPage();
   }
   if (me.limited) { me = null; return addPasskeyPage(); }
+  const newEmail = sessionStorage.getItem('burgut-email');
+  if (newEmail) {
+    sessionStorage.removeItem('burgut-email');
+    await post('email/confirm', { token: newEmail }).then((r) => { me.email = r.email; setTimeout(() => say(`You now sign in as ${r.email}.`), 500); }, (err) => setTimeout(() => say(words(err.message)), 500));
+  }
   $('app').replaceChildren(h('div', { class: 'frame' },
     h('div', { class: 'side' }, h('div', { class: 'word' }, 'Burgut'),
       h('nav', { 'aria-label': 'Pages' }, mine().map(([id, title]) => h('a', { href: `#${id}` }, icon(id), title))),
-      h('div', { class: 'who small' }, h('div', {}, me.email), h('div', { class: 'mut' }, me.role === 'owner' ? 'Owner' : 'Viewer'))),
+      h('div', { class: 'who small' }, h('div', {}, me.email), h('div', { class: 'mut' }, me.roleName))),
     h('main')));
   await go();
 }
@@ -194,6 +291,8 @@ addEventListener('hashchange', () => (location.hash.startsWith('#invite=') ? voi
 // ---- Parts of several pages ----
 
 export const owner = () => me.role === 'owner';
+/** Whether one's role allows this in an area at all. The server checks also where, and shows only what is inside. */
+export const can = (area, act = 'read') => owner() || !!me.rights?.[area]?.includes(act);
 const RANGES = [['hour', '1 hour'], ['day', '24 hours'], ['week', '7 days'], ['month', '30 days']];
 let range = 'hour';
 export const percent = (share) => `${(share * 100).toFixed(share > 0 && share < 0.1 ? 1 : 0)}%`;
@@ -231,7 +330,7 @@ const siteRow = (s) => h('a', { class: 'row', href: `#sites/${s.id}` },
 async function overviewPage() {
   const draw = (o) => {
     const name = (id) => [...o.servers, ...o.sites].find((x) => x.id === id)?.name ?? '';
-    const where = (id) => (id === 'burgut' ? (owner() ? '#settings' : '#overview') : o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
+    const where = (id) => (id === 'burgut' ? (can('settings') ? '#settings' : '#overview') : o.servers.some((s) => s.id === id) ? `#servers/${id}` : `#sites/${id}`);
     return [
       o.problems.length ? o.problems.map((p) => h('a', { class: 'plain', href: where(p.about) }, banner(p.text.startsWith(name(p.about)) ? p.text : `${name(p.about)}: ${p.text}`, `Since ${at(p.since)}`)))
         : o.servers.length + o.sites.length ? banner('Everything is running', null, 'blu', 'ok') : null,
@@ -239,9 +338,9 @@ async function overviewPage() {
       o.mail === 'none' && owner() ? banner('Burgut cannot email you yet', h('span', {}, 'Problems show only here until you ', h('a', { href: '#settings' }, 'set up email'), '.'), 'blu', 'info') : null,
       o.mail === 'failed' ? banner('The last email could not be sent', owner() ? h('a', { href: '#settings' }, 'Check the email sender') : 'Tell an owner.') : null,
       h('div', { class: 'cols' },
-        card('Servers', o.servers.length ? h('div', { class: 'rows' }, o.servers.map(serverRow)) : empty(h('a', { href: '#servers' }, 'Add your first server'))),
+        can('servers') ? card('Servers', o.servers.length ? h('div', { class: 'rows' }, o.servers.map(serverRow)) : empty(can('servers', 'add') ? h('a', { href: '#servers' }, 'Add your first server') : 'None yet.')) : null,
         o.apps.length ? card('Apps', h('div', { class: 'rows' }, o.apps.map(appRow))) : null,
-        card('Websites', o.sites.length ? h('div', { class: 'rows' }, o.sites.map(siteRow)) : empty(h('a', { href: '#sites' }, 'Add your first website')))),
+        can('alarms') ? card('Websites', o.sites.length ? h('div', { class: 'rows' }, o.sites.map(siteRow)) : empty(can('alarms', 'add') ? h('a', { href: '#sites' }, 'Add your first website') : 'None yet.')) : null),
     ].flat().filter(Boolean);
   };
   const box = h('div', { class: 'stack' }, draw(await api('overview')));
@@ -273,7 +372,7 @@ async function serversPage(id, service) {
   };
   const draw = ({ servers }) => h('section', { class: 'card' }, servers.length ? h('div', { class: 'rows' }, servers.map(serverRow)) : empty('No servers yet. A server can be any Linux machine, also the one Burgut runs on.'));
   const box = h('div', {}, draw(await api('servers')));
-  return { body: [heading('Servers', owner() ? button('Add a server', () => void add(), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('servers', { quiet: true }))) };
+  return { body: [heading('Servers', can('servers', 'add') ? button('Add a server', () => void add(), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('servers', { quiet: true }))) };
 }
 
 const STATES = { running: ['Running', 'grn', 'ok'], restarting: ['Starting again and again', 'red', 'bad'], exited: ['Stopped', 'amb', 'warn'], gone: ['Gone', 'red', 'bad'], paused: ['Paused', 'amb', 'warn'], created: ['Not started'], dead: ['Broken', 'red', 'bad'] };
@@ -307,7 +406,7 @@ async function servicePage(id, name) {
     h('div', { class: 'tiles' }, tile('Processor', s.state === 'running' ? percent(s.busy) : '–', 'Of the whole server'), tile('Memory', s.state === 'running' ? ram(s.memory) : '–', s.limit ? `of ${ram(s.limit)}` : 'No limit', s.limit ? meter(s.memory / s.limit, 0.92) : null),
       tile(s.state === 'running' ? 'Runs for' : 'Stopped for', s.since ? ago(s.since) : '–'), tile('Restarts by itself', s.restarts, 'Since it was made')),
   ].filter(Boolean);
-  const s = await api('service', { id, service: name }), top = h('div', { class: 'stack' }, draw(s)), may = (what) => owner() && s.allow.includes(what) && !s.silent && s.state !== 'gone';
+  const s = await api('service', { id, service: name }), top = h('div', { class: 'stack' }, draw(s)), may = (what) => can(what === 'logs' ? 'logs' : 'servers', what === 'logs' ? 'read' : 'edit') && s.allow.includes(what) && !s.silent && s.state !== 'gone';
   const g = graphs('service/history', id, (a) => serviceCharts(a, s.limit), { service: s.app ? `app:${s.app}` : name });
   await g.start();
   return {
@@ -339,12 +438,12 @@ async function serverPage(id) {
   };
 
   const draw = (now) => {
-    const r = now.report, may = (what) => owner() && r.allow.includes(what) && !now.silent;
+    const r = now.report, may = (what) => can(what === 'logs' ? 'logs' : 'servers', what === 'logs' ? 'read' : 'edit') && r.allow.includes(what) && !now.silent;
     return [
       now.list.map((p) => banner(p.text, `Since ${at(p.since)}`)),
-      !now.joined ? banner('Not connected yet', owner() ? 'Use “Connect again” below for a new command.' : 'An owner has to run a command on it.', 'blu', 'info') : null,
+      !now.joined ? banner('Not connected yet', can('servers', 'edit') ? 'Use “Connect again” below for a new command.' : 'An owner has to run a command on it.', 'blu', 'info') : null,
       now.joined && !r ? banner('Waiting for the first report', 'It comes within a minute.', 'blu', 'info') : null,
-      r && owner() && me.helper && r.helper !== me.helper ? banner('The helper on this server is another version', h('span', {}, `It is ${r.helper}; this Burgut has ${me.helper}. Run there: `, h('b', {}, 'sudo burgut-helper update')), 'blu', 'info') : null,
+      r && can('servers', 'edit') && me.helper && r.helper !== me.helper ? banner('The helper on this server is another version', h('span', {}, `It is ${r.helper}; this Burgut has ${me.helper}. Run there: `, h('b', {}, 'sudo burgut-helper update')), 'blu', 'info') : null,
       r ? h('div', { class: 'tiles' },
         tile('Processor', percent(r.busy), many(r.cores, 'core'), meter(r.busy, now.limits.busy / 100)),
         tile('Memory', percent(share(r.memory)), `${ram(r.memory.used)} of ${ram(r.memory.total)}`, meter(share(r.memory), now.limits.memory / 100)),
@@ -353,7 +452,7 @@ async function serverPage(id) {
       r ? card('Services', r.services.length ? h('div', { class: 'services' }, table(['Name', 'State', '>Processor', '>Memory', ''], r.services.map((x) => h('tr', {},
         h('td', {}, h('div', { class: 't' }, x.state === 'gone' ? x.name : h('a', { href: `#servers/${id}/${encodeURIComponent(x.name)}` }, x.name)), h('div', { class: 'd' }, x.image), x.state === 'running' ? h('div', { class: 'd phone' }, `${percent(x.busy)} · ${ram(x.memory)}`) : null), h('td', {}, servicePill(x), x.since && x.state !== 'gone' ? h('div', { class: 'd' }, `for ${ago(x.since)}`) : null),
         h('td', { class: 'r' }, x.state === 'running' ? percent(x.busy) : '–'), h('td', { class: 'r' }, x.state === 'running' ? `${ram(x.memory)}${x.limit ? ` of ${ram(x.limit)}` : ''}` : '–'),
-        h('td', { class: 'acts' }, x.state === 'gone' ? (owner() ? button('Take off the list', step(() => forget(x.name))) : null) : [may('logs') ? button('Log', step(() => logsOf(id, x.name))) : null, may('restart') ? button(x.state === 'exited' ? 'Start' : 'Restart', step(() => restart(id, x.name, x.state === 'exited'))) : null]))))) : empty(r.docker === 'no' ? 'There is no Docker on this server.' : r.docker === 'failed' ? 'Docker does not answer.' : 'No services in Docker yet.')) : null,
+        h('td', { class: 'acts' }, x.state === 'gone' ? (can('servers', 'edit') ? button('Take off the list', step(() => forget(x.name))) : null) : [may('logs') ? button('Log', step(() => logsOf(id, x.name))) : null, may('restart') ? button(x.state === 'exited' ? 'Start' : 'Restart', step(() => restart(id, x.name, x.state === 'exited'))) : null]))))) : empty(r.docker === 'no' ? 'There is no Docker on this server.' : r.docker === 'failed' ? 'Docker does not answer.' : 'No services in Docker yet.')) : null,
     ].flat().filter(Boolean);
   };
   const top = h('div', { class: 'stack' }, draw(s));
@@ -366,17 +465,17 @@ async function serverPage(id) {
     body: [
       h('p', { class: 'small' }, h('a', { href: '#servers' }, '‹ Servers')), heading(s.name, serverPill(s)),
       h('div', { class: 'stack' }, top, s.report ? g.parts : null,
-        owner() ? h('div', { class: 'cols' },
-          s.report ? card('What Burgut may do', h('div', { class: 'pad stack' },
+        h('div', { class: 'cols' },
+          s.report && can('servers', 'edit') ? card('What Burgut may do', h('div', { class: 'pad stack' },
             h('p', {}, allowed.length ? `Watch, and: ${allowed.map((a) => ({ logs: 'read and search logs', restart: 'restart services', errors: 'receive errors from the logs', publish: 'put apps online and take care of them', shell: 'open a command window' })[a]).join(', ')}.` : 'Only watch.'),
             h('p', { class: 'mut small' }, 'Only the server itself can change this, so nobody who gets into Burgut can. Run this there, and name only what you want:'),
             h('p', { class: 'link' }, 'sudo burgut-helper allow errors logs restart publish'),
             h('p', { class: 'mut small' }, 'Add the word “shell” only if owners should be able to open a command window, which is full control of this server.'),
             h('p', { class: 'mut small' }, 'To go back to only watching: sudo burgut-helper allow nothing. When “errors” is taken away, Burgut deletes the errors it has from this server.'))) : null,
-          card(['Alarm limits', button('Change', step(limits))], h('div', { class: 'pad stack' }, h('p', {}, `Email at ${s.limits.disk}% disk, ${s.limits.memory}% memory or ${s.limits.busy}% processor.`),
+          !can('alarms') ? null : card(['Alarm limits', can('alarms', 'edit') ? button('Change', step(limits)) : null], h('div', { class: 'pad stack' }, h('p', {}, `Email at ${s.limits.disk}% disk, ${s.limits.memory}% memory or ${s.limits.busy}% processor.`),
             h('p', { class: 'mut small' }, 'Only when it lasts: 2 minutes for the disk, 10 for memory, 15 for the processor.'))),
           card('This server', h('div', { class: 'pad stack' }, s.report ? h('p', { class: 'mut small' }, `Linux ${s.report.kernel}, helper ${s.report.helper}, last seen ${at(s.seenAt)}`) : null,
-            h('div', { class: 'btns' }, allowed.includes('shell') ? button('Command window', step(() => commandWindow(id, s.name))) : null, button('Rename', step(rename)), button('Connect again', step(again)), button('Remove', step(remove), 'bad'))))) : null),
+            h('div', { class: 'btns' }, allowed.includes('shell') && owner() ? button('Command window', step(() => commandWindow(id, s.name))) : null, can('servers', 'edit') ? [button('Rename', step(rename)), button('Connect again', step(again))] : null, can('servers', 'delete') ? button('Remove', step(remove), 'bad') : null))))),
     ],
     again: async () => {
       const now = await post('server', { id, quiet: true });
@@ -419,7 +518,7 @@ async function errorPage(id) {
     h('p', { class: 'small' }, h('a', { href: '#errors' }, '‹ Errors')), heading(`Error in ${e.service}`, e.state === 'solved' ? pill('Solved', 'grn', 'ok') : e.state === 'ignored' ? pill('Ignored') : e.back ? pill('Came back', 'red', 'bad') : pill('Open', 'amb', 'warn')),
     h('div', { class: 'stack' },
       card('What it says', h('div', { class: 'pad stack' }, h('pre', { class: 'log short', tabindex: '0' }, [e.text, ...e.more].join('\n')),
-        h('div', { class: 'btns' }, e.state === 'open' ? [button('Solved', set('solved', 'Marked as solved. You get an email if it comes back.'), 'fill'), button('Ignore', set('ignored', 'Ignored. It sends no more emails.'))] : button('Open again', set('open', 'Open again.')), e.logs ? button('Show the log around it', step(around)) : null))),
+        h('div', { class: 'btns' }, !can('logs', 'edit') ? null : e.state === 'open' ? [button('Solved', set('solved', 'Marked as solved. You get an email if it comes back.'), 'fill'), button('Ignore', set('ignored', 'Ignored. It sends no more emails.'))] : button('Open again', set('open', 'Open again.')), e.logs ? button('Show the log around it', step(around)) : null))),
       h('div', { class: 'tiles' }, tile('In 24 hours', e.day), tile('All together', e.n), tile('First', at(e.firstAt)), tile('Last', at(e.lastAt), h('a', { href: `#servers/${e.server}` }, e.on))),
       card('Each hour, 7 days', lines({ name: 'Errors', rows: e.rows.map((r) => ({ at: r.at, value: r.n })), step: e.step, from: e.from, to: e.to, format: count }))),
   ] };
@@ -471,7 +570,7 @@ async function sitesPage(id) {
   const add = async () => { if (await editSite()) { await new Promise((r) => setTimeout(r, 700)); await redraw(); } };
   const draw = ({ sites }) => h('section', { class: 'card' }, sites.length ? h('div', { class: 'rows' }, sites.map(siteRow)) : empty('No websites yet. Burgut asks each one every minute whether it answers.'));
   const box = h('div', {}, draw(await api('sites')));
-  return { body: [heading('Websites', owner() ? button('Add a website', step(add), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('sites', { quiet: true }))) };
+  return { body: [heading('Websites', can('alarms', 'add') ? button('Add a website', step(add), 'fill') : null), box], again: async () => box.replaceChildren(draw(await post('sites', { quiet: true }))) };
 }
 
 async function sitePage(id) {
@@ -495,7 +594,7 @@ async function sitePage(id) {
     body: [
       h('p', { class: 'small' }, h('a', { href: '#sites' }, '‹ Websites')), heading(s.name, sitePill(s)),
       h('p', { class: 'under' }, h('a', { href: s.url, target: '_blank', rel: 'noreferrer' }, s.url)),
-      h('div', { class: 'stack' }, top, g.parts, owner() ? h('div', { class: 'btns' }, button('Change', step(async () => { if (await editSite(s)) await redraw(); })), button('Remove', step(remove), 'bad')) : null),
+      h('div', { class: 'stack' }, top, g.parts, h('div', { class: 'btns' }, can('alarms', 'edit') ? button('Change', step(async () => { if (await editSite(s)) await redraw(); })) : null, can('alarms', 'delete') ? button('Remove', step(remove), 'bad') : null)),
     ],
     again: async () => { top.replaceChildren(...draw(await post('site', { id, quiet: true }))); await g.again(); },
   };
@@ -523,9 +622,9 @@ async function settingsPage() {
     h('div', { class: 'stack narrow' },
       m.failed ? banner('The last email could not be sent', 'Check the sender below.') : null,
       card('Email', h('form', { class: 'pad form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, save, error); } },
-        h('p', { class: 'mut' }, 'Burgut writes to every owner when something breaks and when it works again. Use the mail server of your email provider.'),
+        h('p', { class: 'mut' }, 'Burgut writes to every owner, and to each person whose role covers it, when something breaks and when it works again. Use the mail server of your email provider.'),
         h('div', { class: 'two' }, field('Mail server', host), field('Port', port)), h('div', { class: 'two' }, field('User', user), field('Password', password)), field('Sender’s address', from), error,
-        h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and send a test'), m.host ? button('Stop sending email', step(stop), 'bad') : null))),
+        h('div', { class: 'btns' }, owner() ? h('button', { class: 'btn fill' }, 'Save and send a test') : null, m.host && owner() ? button('Stop sending email', step(stop), 'bad') : null))),
       storage,
       card('Address', h('div', { class: 'pad stack' }, h('p', {}, location.origin),
         h('p', { class: 'mut small' }, 'To move Burgut to another address, run this on its server. Passkeys belong to one address, so everyone makes a new one after that. On each server you watch, then run: sudo burgut-helper url https://new.example.com'), h('p', { class: 'link' }, 'sudo burgut address new.example.com you@example.com'))),
@@ -536,12 +635,53 @@ async function settingsPage() {
 
 // ---- Team ----
 
+const AREA_NAMES = { servers: 'Servers and their services', apps: 'Apps', logs: 'Logs and errors', backups: 'Backups', jobs: 'Timed jobs', alarms: 'Alarm limits and websites', team: 'Team and roles', settings: 'Settings: email and storage (see only)' };
+const ACT_NAMES = { read: 'See', add: 'Add', edit: 'Change', delete: 'Remove' };
+const roleText = (r, places) => {
+  const areas = Object.entries(r.rights).filter(([, acts]) => acts.length).map(([area, acts]) => `${AREA_NAMES[area]}: ${acts.map((a) => ACT_NAMES[a].toLowerCase()).join(', ')}`);
+  const name = (list, kind) => list.map((x) => places[kind].find((p) => p.id === x)?.name ?? 'one removed').join(', ');
+  const where = [r.servers === 'all' ? 'all servers' : r.servers.length ? `servers ${name(r.servers, 'servers')}` : null, r.apps === 'all' ? (r.servers.length || r.servers === 'all' ? 'all apps there' : null) : r.apps.length ? `apps ${name(r.apps, 'apps')}` : null].filter(Boolean);
+  return `${areas.length ? areas.join(' · ') : 'Nothing'}${where.length ? ` — on ${where.join(', ')}` : ''}`;
+};
+
+/** Makes or changes a role. Only what one's own role has can be ticked. */
+const editRole = (r, places) => open(r ? `Change ${r.name}` : 'Make a role', (close) => {
+  const error = h('p', { class: 'error', role: 'alert' }), name = h('input', { maxlength: '40', value: r?.name ?? '', placeholder: 'Developer', required: true });
+  const ticks = {};
+  const grid = table(['Area', ...Object.values(ACT_NAMES)], Object.keys(AREA_NAMES).map((area) => h('tr', {}, h('td', {}, AREA_NAMES[area]), Object.keys(ACT_NAMES).map((act) => {
+    if (area === 'settings' && act !== 'read') return h('td', { class: 'mut small' }, 'Owners'); // changing settings is for owners only
+    const box = h('input', { type: 'checkbox', checked: !!r?.rights[area]?.includes(act), disabled: !can(area, act), 'aria-label': `${AREA_NAMES[area]}: ${ACT_NAMES[act]}` });
+    ticks[`${area} ${act}`] = box;
+    return h('td', {}, box);
+  }))));
+  const chooser = (kind, allText) => {
+    const list = places[kind], had = r ? r[kind] : 'all';
+    const all = h('input', { type: 'radio', name: kind, checked: had === 'all' }), some = h('input', { type: 'radio', name: kind, checked: had !== 'all' });
+    const boxes = list.map((x) => [x.id, h('input', { type: 'checkbox', checked: had !== 'all' && had.includes(x.id) })]);
+    const pick = h('div', { class: 'stack' }, boxes.length ? boxes.map(([id, box]) => h('label', { class: 'tick' }, box, list.find((x) => x.id === id).name)) : h('p', { class: 'mut small' }, 'None that you can see.'));
+    return { parts: [h('label', { class: 'tick' }, all, allText), h('label', { class: 'tick' }, some, kind === 'servers' ? 'Only these servers' : 'Only these apps'), pick], read: () => (all.checked ? 'all' : boxes.filter(([, b]) => b.checked).map(([id]) => id)) };
+  };
+  const servers = chooser('servers', 'All servers'), apps = chooser('apps', 'All apps on those servers');
+  const save = async () => {
+    const rights = {};
+    for (const [key, box] of Object.entries(ticks)) if (box.checked) { const [area, act] = key.split(' '); (rights[area] ??= []).push(act); }
+    await api('roles/save', { id: r?.id, name: name.value, rights, servers: servers.read(), apps: apps.read() });
+    close(true);
+  };
+  return h('form', { class: 'form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, save, error); } },
+    field('Name', name), h('div', { class: 'tall' }, grid), h('p', { class: 'mut small' }, 'Who may add, change or remove something may also see it. The command window and recovery codes stay with owners.'),
+    h('fieldset', { class: 'stack' }, h('legend', {}, 'Where'), ...servers.parts), h('fieldset', { class: 'stack' }, h('legend', {}, 'Which apps'), ...apps.parts),
+    error, h('div', { class: 'btns' }, button('Cancel', () => close(null)), h('button', { class: 'btn fill' }, 'Save')));
+}, 'wide');
+
 async function teamPage() {
-  const t = await api('team');
+  const [t, { roles }, servers, apps] = await Promise.all([api('team'), api('roles'), post('servers').then((x) => x.servers, () => []), post('apps').then((x) => x.apps, () => [])]);
+  const places = { servers, apps };
+  const choices = (keep) => [...(owner() ? [['owner', 'Owner: everything, also this team']] : []), ...roles.map((r) => [r.id, `${r.name}: ${roleText(r, places)}`])].filter(([id]) => keep(id));
   const invite = () => open('Invite someone', (close) => {
     const error = h('p', { class: 'error', role: 'alert' });
     const email = h('input', { type: 'email', required: true });
-    const role = h('select', {}, h('option', { value: 'viewer' }, 'Viewer: sees servers and websites, changes nothing'), h('option', { value: 'owner' }, 'Owner: everything, also this team'));
+    const role = h('select', {}, choices(() => true).map(([id, text]) => h('option', { value: id }, text)));
     return h('form', { class: 'form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, async () => close((await api('team/invite', { email: email.value, role: role.value })).link), error); } },
       field('Email', email), field('Role', role), error, h('div', { class: 'btns' }, button('Cancel', () => close(null)), h('button', { class: 'btn fill' }, 'Make a link')));
   }).then(async (link) => {
@@ -557,13 +697,43 @@ async function teamPage() {
     await api('team/remove', { id: s.id });
     await redraw();
   });
+  const changeRole = (s) => step(async () => {
+    const done = await open(`Role of ${s.email}`, (close) => {
+      const error = h('p', { class: 'error', role: 'alert' }), role = h('select', {}, choices((id) => id !== 'owner').map(([id, text]) => h('option', { value: id, selected: id === s.role }, text)));
+      return h('form', { class: 'form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, async () => { await api('team/role', { id: s.id, role: role.value }); close(true); }, error); } },
+        field('Role', role), h('p', { class: 'mut small' }, 'It counts at once, also where they are signed in now.'), error, h('div', { class: 'btns' }, button('Cancel', () => close(null)), h('button', { class: 'btn fill' }, 'Save')));
+    });
+    if (done) await redraw();
+  });
+  const resetSignIn = (s) => step(async () => {
+    if (!(await sure(`Reset the sign-in of ${s.email}?`, 'Their passkeys, password and sessions stop working now. They get a new invitation, for 48 hours, to make a new passkey or password. Use it when someone lost their devices, or when they may be in the wrong hands.', 'Reset'))) return;
+    const r = await api('team/reset', { id: s.id });
+    await open('Their new invitation', (close) => (r.emailed ? [
+      h('p', { class: 'mut' }, `It was emailed to ${s.email}, and works once, for 48 hours. Only they get the link: tell them to look for it.`),
+      h('div', { class: 'btns' }, button('Done', () => close(true), 'fill')),
+    ] : [
+      h('p', { class: 'mut' }, 'Burgut cannot send email, so give them this link yourself. It works once, for 48 hours.'), h('p', { class: 'link' }, r.link),
+      h('div', { class: 'btns' }, button('Copy', async () => { await navigator.clipboard.writeText(r.link); say('Copied.'); }), button('Done', () => close(true), 'fill')),
+    ]));
+    await redraw();
+  });
+  const dropRole = (r) => step(async () => {
+    if (!(await sure(`Remove the role ${r.name}?`, 'Only a role that nobody has can be removed.', 'Remove'))) return;
+    await api('roles/remove', { id: r.id });
+    await redraw();
+  });
   const alone = t.staff.filter((s) => s.role === 'owner').length === 1;
   return { body: [
-    heading('Team', button('Invite someone', () => void invite(), 'fill')),
+    heading('Team', can('team', 'add') ? button('Invite someone', () => void invite(), 'fill') : null),
     h('div', { class: 'stack' },
-      card('People', h('div', { class: 'rows' }, t.staff.map((s) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, s.email), h('div', { class: 'd' }, `${many(s.passkeys, 'passkey')}, since ${at(s.addedAt)}`)), pill(s.role === 'owner' ? 'Owner' : 'Viewer', s.role === 'owner' ? 'blu' : ''), s.email === me.email ? pill('You') : button('Remove', remove(s), 'bad'))),
-        t.invites.map((i) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, i.email), h('div', { class: 'd' }, `Invited as ${i.role === 'owner' ? 'an owner' : 'a viewer'}, until ${at(i.until)}`)), button('Take back', step(async () => { await api('team/uninvite', { id: i.id }); await redraw(); })))))),
-      alone ? h('p', { class: 'mut small' }, 'You are the only owner. Keep a second passkey and your recovery codes safe.') : null,
+      card('People', h('div', { class: 'rows' }, t.staff.map((s) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, s.email), h('div', { class: 'd' }, `${many(s.passkeys, 'passkey')}${s.password ? ' and a password' : ''}, since ${at(s.addedAt)}`)),
+        pill(s.roleName, s.role === 'owner' ? 'blu' : ''), s.email === me.email ? pill('You') : h('div', { class: 'btns' }, s.mine && s.role !== 'owner' && can('team', 'edit') ? button('Role', changeRole(s)) : null, s.mine && can('team', 'edit') ? button('Reset sign-in', resetSignIn(s)) : null, s.mine && can('team', 'delete') ? button('Remove', remove(s), 'bad') : null))),
+        t.invites.map((i) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, i.email), h('div', { class: 'd' }, `Invited as ${i.role === 'owner' ? 'an owner' : i.roleName}, until ${at(i.until)}`)), i.mine && can('team', 'delete') ? button('Take back', step(async () => { await api('team/uninvite', { id: i.id }); await redraw(); })) : null)))),
+      alone && owner() ? h('p', { class: 'mut small' }, 'You are the only owner. Keep a second passkey and your recovery codes safe.') : null,
+      card(['Roles', can('team', 'edit') ? button('Make a role', step(async () => { if (await editRole(null, places)) await redraw(); })) : null],
+        h('div', { class: 'rows' }, h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, 'Owner'), h('div', { class: 'd' }, 'Everything, also the command window and recovery codes. It cannot be changed.'))),
+          roles.map((r) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, r.name), h('div', { class: 'd' }, `${roleText(r, places)} · ${many(r.people, 'person', 'people')}`)),
+            h('div', { class: 'btns' }, can('team', 'edit') ? button('Change', step(async () => { if (await editRole(r, places)) await redraw(); })) : null, can('team', 'delete') ? button('Remove', dropRole(r), 'bad') : null))))),
       card('Who did what', t.log.length ? table(['When', 'Who', 'What'], t.log.map((l) => h('tr', {}, h('td', {}, time(l.at)), h('td', {}, l.who), h('td', {}, l.what, l.where ? h('div', { class: 'd' }, l.where) : null)))) : empty('Nothing yet.')),
       h('p', { class: 'mut small' }, 'The last 100 actions. They are kept for 12 months.')),
   ] };
@@ -584,17 +754,48 @@ async function mePage() {
     await api('keys/remove', { id: p.id });
     await redraw();
   });
+  const choose = step(async () => {
+    const done = await open(me.password ? 'Change your password' : 'Set a password', (close) => {
+      const error = h('p', { class: 'error', role: 'alert' }), fields = newPasswordFields();
+      return h('form', { class: 'form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, async () => { await api('me/password', { password: fields.value() }); close(true); }, error); } },
+        ...fields.parts, h('p', { class: 'mut small' }, 'Each time you sign in with it, Burgut also sends a code to your email. Other devices are signed out.'), error,
+        h('div', { class: 'btns' }, button('Cancel', () => close(null)), h('button', { class: 'btn fill' }, 'Save')));
+    });
+    if (done) { me.password = true; say('Your password is set.'); await redraw(); }
+  });
+  const unset = step(async () => {
+    if (!(await sure('Remove your password?', 'After this you sign in only with a passkey.', 'Remove'))) return;
+    await api('me/password/remove');
+    me.password = false;
+    await redraw();
+  });
+  const moveEmail = step(async () => {
+    const to = await open('Change your email address', (close) => {
+      const error = h('p', { class: 'error', role: 'alert' }), email = h('input', { type: 'email', autocomplete: 'email', required: true });
+      return h('form', { class: 'form', novalidate: true, onsubmit: (e) => { e.preventDefault(); void run(e.submitter, async () => close((await api('me/email', { email: email.value })).to), error); } },
+        field('New email address', email), h('p', { class: 'mut small' }, `Burgut sends a link there. It changes once you open that link, within an hour, in a browser where you are signed in. ${me.email} gets a note about it.`), error,
+        h('div', { class: 'btns' }, button('Cancel', () => close(null)), h('button', { class: 'btn fill' }, 'Send the link')));
+    });
+    if (to) say(`We sent a link to ${to}. Open it within an hour.`);
+  });
   return { body: [
     heading('Your sign-in'),
     h('div', { class: 'stack' },
+      k.passkeys.length === 0 ? banner('You have no passkey', 'You sign in with your password and an emailed code. A passkey is quicker and cannot be guessed.', 'blu', 'info') :
       k.passkeys.length < 2 ? banner('You have one passkey', 'Add a second one, on your phone or a security key, so losing this device does not lock you out.') : null,
-      card(['Passkeys', button('Add a passkey', step(add))], h('div', { class: 'rows' }, k.passkeys.map((p) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, p.label), h('div', { class: 'd' }, `Added ${at(p.addedAt)}, last used ${at(p.usedAt)}`)), k.passkeys.length > 1 ? button('Remove', drop(p), 'bad') : null)))),
+      card(['Passkeys', button('Add a passkey', step(add))], h('div', { class: 'rows' }, k.passkeys.map((p) => h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, p.label), h('div', { class: 'd' }, `Added ${at(p.addedAt)}, last used ${at(p.usedAt)}`)), k.passkeys.length > 1 || me.password ? button('Remove', drop(p), 'bad') : null)))),
+      me.mail ? card(['Password', h('div', { class: 'btns' }, button(me.password ? 'Change' : 'Set a password', choose), me.password && k.passkeys.length ? button('Remove', unset, 'bad') : null)],
+        h('p', { class: 'pad mut' }, me.password ? 'You can sign in with your password and a code sent to your email.' : 'You sign in with passkeys only. A password, with a code by email, helps on devices without your passkey.')) : null,
+      card(['Email address', me.mail ? button('Change', moveEmail) : null], h('p', { class: 'pad mut' }, me.email)),
+      card('Alarm emails', h('div', { class: 'pad stack' },
+        h('label', { class: 'tick' }, h('input', { type: 'checkbox', checked: me.alarms, onchange: (e) => void run(e.target, async () => { await api('me/alarms', { on: e.target.checked }); me.alarms = e.target.checked; say(me.alarms ? 'You get alarm emails again.' : 'You get no more alarm emails.'); }) }), 'Email me when something breaks and when it works again'),
+        h('p', { class: 'mut small' }, owner() ? 'About everything. Emails about the security of Burgut, such as a used recovery code, always come.' : 'Only about what your role covers.'))),
       k.role === 'owner' ? card(['Recovery codes', button('Make new codes', step(async () => {
         if (!(await sure('Make new recovery codes?', 'The old ones stop working.', 'Make new codes', false))) return;
         await showCodes((await api('codes')).codes);
         await redraw();
       }))], h('p', { class: 'pad mut' }, `${k.codes} of 8 left. Each one lets you in once if you lose your passkeys.`)) : null,
-      h('div', { class: 'btns' }, button('Sign out', step(signOut)), button('Sign out everywhere', step(async () => { await api('leave-all'); me = null; signInPage(); })))),
+      h('div', { class: 'btns' }, button('Sign out', step(signOut)), button('Sign out everywhere', step(async () => { await api('leave-all'); me = null; await signInPage(); })))),
   ] };
 }
 

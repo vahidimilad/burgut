@@ -164,8 +164,8 @@ export function createSites({ store, now, problems, note, fetchImpl = askAt, loo
       sites: { who: 'all', run: () => ok({ sites: all() }) },
       site: { who: 'all', run: ({ id }) => { const s = find(id); return s ? ok(card(s)) : no(404, 'gone'); } },
       'site/history': { who: 'all', run: history },
-      'sites/save': { who: 'owner', run: save },
-      'sites/remove': { who: 'owner', run: remove },
+      'sites/save': { who: 'all', run: save },
+      'sites/remove': { who: 'all', run: remove },
     },
   };
 }

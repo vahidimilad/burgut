@@ -1,5 +1,5 @@
 /** Backups and timed jobs of an app, and the storage for backups in Settings. */
-import { api, owner, post, run, step } from './deck.js';
+import { api, can, owner, post, run, step } from './deck.js';
 import { at, banner, button, card, empty, field, h, many, number, open, pill, say, size, sure, table } from './kit.js';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -71,8 +71,8 @@ export async function careOf(app, may, changed) {
       h('td', {}, h('div', { class: 't' }, at(b.at)), WHY[b.why] ? h('div', { class: 'd' }, WHY[b.why]) : null),
       h('td', {}, b.state === 'running' ? pill('On its way', 'blu') : b.state === 'failed' ? pill('Failed', 'red', 'bad') : b.away ? pill('Here and in the storage', 'grn', 'ok') : pill('Only on this server', 'amb', 'warn'),
         b.state === 'good' ? h('div', { class: 'd' }, `${many(b.files, 'entry', 'entries')}, ${size(b.bytes)}${b.still ? `, stood still ${b.still} s` : ''}${b.looked ? ', fetched back and read' : ''}`) : null),
-      h('td', { class: 'acts' }, b.text ? button('Why', step(() => output('Backup', b.text))) : null, b.state === 'good' && may() && !app.busy() ? button('Put back', restore(b)) : null)));
-    return card(['Backups', ...(owner() ? [button('Back up now', act('backups/now', {}, 'The backup is on its way.'), '', { disabled: !may() }), button(c.plan ? 'Change' : 'Turn on', plan, c.plan ? '' : 'fill')] : [])],
+      h('td', { class: 'acts' }, b.text ? button('Why', step(() => output('Backup', b.text))) : null, b.state === 'good' && may() && can('backups', 'edit') && !app.busy() ? button('Put back', restore(b)) : null)));
+    return card(['Backups', can('backups', 'add') ? button('Back up now', act('backups/now', {}, 'The backup is on its way.'), '', { disabled: !may() }) : null, can('backups', 'edit') ? button(c.plan ? 'Change' : 'Turn on', plan, c.plan ? '' : 'fill') : null],
       h('div', { class: 'pad stack' },
         c.plan ? h('p', {}, `${whenText(c.plan.when)} · the last ${number(c.plan.keep)} are kept · next ${at(c.plan.next)}`) : banner('The files of this app are not backed up', 'They are only on one disk. Turn on backups to keep copies.'),
         c.kept === false && owner() ? banner('Save the key of your backups', h('span', {}, 'Without it nobody can open them if Burgut is lost. ', button('Show the key', step(async () => { await showKey(); await load(); })))) : null,
@@ -98,15 +98,15 @@ export async function careOf(app, may, changed) {
     h('div', { class: 'stack' }, j.runs.map((r) => h('details', { open: r === j.runs[0] }, h('summary', {}, `${at(r.at)}: ${r.state === 'good' ? `worked, ${took(r.doneAt - r.at)}` : r.state === 'failed' ? 'failed' : 'running now'}${r.why === 'hand' ? ', by hand' : ''}`), h('pre', { class: 'log short', tabindex: '0' }, r.text || 'It said nothing.')))),
     h('div', { class: 'btns' }, button('Close', () => close(), 'fill'))], 'wide'));
   const drop = (j) => step(async () => { if (await sure(`Remove ${j.name}?`, 'It runs no more, and what its last runs said is deleted.', 'Remove')) { await api('jobs/remove', { id: app.id, job: j.id }); await load(); } });
-  const jobs = () => card(['Timed jobs', ...(owner() ? [button('Add a job', edit(null))] : [])], c.jobs.length ? h('div', { class: 'rows' }, c.jobs.map((j) => {
+  const jobs = () => card(['Timed jobs', can('jobs', 'add') ? button('Add a job', edit(null)) : null], c.jobs.length ? h('div', { class: 'rows' }, c.jobs.map((j) => {
     const last = j.runs[0];
     return h('div', { class: 'row' }, h('span', { class: 'm' }, h('div', { class: 't' }, j.name), j.command ? h('div', { class: 'code' }, quoted(j.command)) : null,
       h('div', { class: 'd' }, `${whenText(j.when)}${j.active ? ` · next ${at(j.next)}` : ''}${last ? ` · last ${at(last.at)}` : ''}`)),
     !j.active ? pill('Paused') : last?.state === 'running' ? pill('Running', 'blu') : last?.state === 'failed' ? pill('Failed', 'red', 'bad') : last ? pill('Worked', 'grn', 'ok') : null,
-    owner() ? h('div', { class: 'btns' }, last ? button('Runs', runs(j)) : null, may() && last?.state !== 'running' ? button('Run now', act('jobs/run', { job: j.id }, 'It starts now.')) : null, button('Change', edit(j)), button('Remove', drop(j), 'bad')) : null);
+    h('div', { class: 'btns' }, last ? button('Runs', runs(j)) : null, can('jobs', 'edit') && may() && last?.state !== 'running' ? button('Run now', act('jobs/run', { job: j.id }, 'It starts now.')) : null, can('jobs', 'edit') ? button('Change', edit(j)) : null, can('jobs', 'delete') ? button('Remove', drop(j), 'bad') : null));
   })) : empty('No jobs. A job is a command of this app that runs at set times, such as a clean-up every night.'));
 
-  const draw = () => box.replaceChildren(...[backups(), jobs()].filter(Boolean));
+  const draw = () => box.replaceChildren(...[can('backups') ? backups() : null, can('jobs') ? jobs() : null].filter(Boolean));
   draw();
   return { part: box, busy, again: async () => { await load(post); } };
 }
@@ -131,7 +131,7 @@ export async function storageCard(redraw) {
     h('p', { class: 'mut' }, 'A copy of every backup goes there, so nothing is lost when a server breaks. Use any storage that speaks S3, best at another company or in another city. Everything is encrypted before it leaves the server.'),
     s.url ? (s.text ? banner('Burgut itself could not be backed up', s.text) : h('p', {}, s.self ? `Burgut itself is saved there every day. Last time: ${at(s.self)}` : 'Burgut itself is saved there every day. The first time is on its way.')) : null,
     field('Address', url), h('div', { class: 'two' }, field('Bucket', bucket), field('Region', region)), h('div', { class: 'two' }, field('Access key', user), field('Secret key', secret)), error,
-    h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and try it'), s.url ? button('Stop using it', step(remove), 'bad') : null),
-    s.kept !== null ? h('div', { class: 'stack' }, s.kept ? null : banner('Save the key of your backups', 'Without it nobody can open them if Burgut is lost.'), h('div', {}, button('Show the backup key', step(async () => { if (await showKey()) await redraw(); })))) : null,
+    owner() ? h('div', { class: 'btns' }, h('button', { class: 'btn fill' }, 'Save and try it'), s.url ? button('Stop using it', step(remove), 'bad') : null) : h('p', { class: 'mut small' }, 'Only owners can change this.'),
+    s.kept !== null && owner() ? h('div', { class: 'stack' }, s.kept ? null : banner('Save the key of your backups', 'Without it nobody can open them if Burgut is lost.'), h('div', {}, button('Show the backup key', step(async () => { if (await showKey()) await redraw(); })))) : null,
     h('p', { class: 'mut small' }, 'The access key stays in Burgut: your servers never get it, and they cannot delete what is in the storage. Give it only this one bucket. If the storage can keep old versions or lock files, turn that on: then nobody who gets into Burgut can delete your backups either.')));
 }

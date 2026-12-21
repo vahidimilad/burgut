@@ -66,17 +66,19 @@ export function createErrors({ store, now, tell, note }) {
       say(fresh.filter((e) => !e.back), (n) => (n === 1 ? 'a new kind of error' : `${n} new kinds of errors`));
       say(fresh.filter((e) => e.back), (n) => (n === 1 ? 'a solved error came back' : `${n} solved errors came back`));
       say(often, (n) => (n === 1 ? 'an error happens much more often than usual' : `${n} errors happen much more often than usual`));
-      void tell(`Errors on ${s.name}`, `${rows.join('\n')}\n\nRead them on the Errors page.`);
+      void tell(`Errors on ${s.name}`, `${rows.join('\n')}\n\nRead them on the Errors page.`, { area: 'logs', about: s.id });
     }
   }
 
   const card = (e) => ({ id: e.id, server: e.server, on: e.on_name, service: e.service, text: e.text, n: e.n, day: sum(e.id, hourOf(now()) - 23 * 3600, hourOf(now()) + 3600), firstAt: e.first_at, lastAt: e.last_at, state: e.state, back: !!e.back });
-  function list({ state }) {
+  /** Only of the servers whose logs `s` may read. */
+  const theirs = (s) => (server) => s.may('logs', 'read', { server });
+  function list({ state }, s) {
     if (!Object.hasOwn(STATES, state)) return no(404, 'gone');
-    const counts = { open: 0, solved: 0, ignored: 0 };
-    for (const r of store.all('SELECT state, count(*) n FROM errors GROUP BY state')) counts[r.state] = r.n;
-    const allowed = store.all('SELECT report FROM servers WHERE report IS NOT NULL').filter((r) => JSON.parse(r.report).allow.includes('errors')).length;
-    return ok({ counts, allowed, errors: store.all('SELECT e.*, s.name AS on_name FROM errors e JOIN servers s ON s.id = e.server WHERE e.state = ? ORDER BY e.last_at DESC LIMIT 200', state).map(card) });
+    const counts = { open: 0, solved: 0, ignored: 0 }, mine = theirs(s);
+    for (const r of store.all('SELECT server, state, count(*) n FROM errors GROUP BY server, state')) if (mine(r.server)) counts[r.state] += r.n;
+    const allowed = store.all('SELECT id, report FROM servers WHERE report IS NOT NULL').filter((r) => mine(r.id) && JSON.parse(r.report).allow.includes('errors')).length;
+    return ok({ counts, allowed, errors: store.all('SELECT e.*, s.name AS on_name FROM errors e JOIN servers s ON s.id = e.server WHERE e.state = ? ORDER BY e.last_at DESC', state).filter((e) => mine(e.server)).slice(0, 200).map(card) });
   }
   function one({ id }) {
     const e = find(id);
@@ -95,12 +97,12 @@ export function createErrors({ store, now, tell, note }) {
   }
   return {
     receive, look,
-    open: () => store.get("SELECT count(*) n FROM errors WHERE state = 'open'").n,
+    open: (s) => store.all("SELECT server, count(*) n FROM errors WHERE state = 'open' GROUP BY server").filter((r) => theirs(s)(r.server)).reduce((a, r) => a + r.n, 0),
     tidy() {
       store.run('DELETE FROM errors WHERE last_at < ?', now() - KEEP_MS);
       store.run('DELETE FROM error_hours WHERE at < ?', hourOf(now()) - 8 * 24 * 3600);
     },
-    // Only owners: these come from the logs, which only owners may read.
-    routes: { errors: { who: 'owner', run: list }, error: { who: 'owner', run: one }, 'error/set': { who: 'owner', run: set } },
+    // These come from the logs: only for who may read them (roles.js).
+    routes: { errors: { who: 'all', run: list }, error: { who: 'all', run: one }, 'error/set': { who: 'all', run: set } },
   };
 }

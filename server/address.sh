@@ -30,7 +30,8 @@ write_address() {
 start_new() {
   local web="/var/lib/burgut/Caddyfile.used"
   docker compose up -d --build --wait || return 1
-  if [ -f "$web" ] && ! cmp -s Caddyfile "$web" && docker compose ps --services | grep -qx caddy; then docker compose up -d --force-recreate --no-deps --wait caddy || return 1; fi
+  # Caddy reads its file at the start, from the folder that was there then: a changed one needs a new Caddy.
+  if ! cmp -s Caddyfile "$web" && docker compose ps --services | grep -qx caddy; then docker compose up -d --force-recreate --no-deps --wait caddy || return 1; fi
   cp Caddyfile "$web"
   wake_helper
 }

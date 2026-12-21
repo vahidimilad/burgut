@@ -69,14 +69,14 @@ if (what === 'restore') {
     await unlock(locked, plain, key.trim(), typed);
     const secret = takeSecret(plain); // also checks that it is a whole Burgut
     const s = openStore(plain);
-    for (const table of ['staff_sessions', 'invites']) s.run(`DELETE FROM ${table}`); // what was open then does not open again
+    for (const table of ['staff_sessions', 'invites', 'sign_codes', 'sign_links']) s.run(`DELETE FROM ${table}`); // what was open then does not open again
     const who = keepOut(s, openLive()), keys = createKeys(secret);
     s.close();
     place(plain);
     // The secret goes to the output for the burgut command; what people should read goes to the screen.
     const emailOf = (p) => { try { return keys.open(p.email, `staff:${p.id}`); } catch { return '(unknown)'; } };
     console.error('People who can sign in now:');
-    for (const p of who.staff) console.error(`  ${p.role.padEnd(6)}  ${emailOf(p)}  ${p.keys} passkey${p.keys === 1 ? '' : 's'}`);
+    for (const p of who.staff) console.error(`  ${(p.role === 'owner' ? 'Owner' : p.role_name ?? 'No role').padEnd(12)}  ${emailOf(p)}  ${p.keys} passkey${p.keys === 1 ? '' : 's'}`);
     if (who.removed.length) console.error(`Removed after this backup was made, and kept out: ${who.removed.map(emailOf).join(', ')}`);
     console.error('Whoever joined after this backup was made must be invited again.');
     console.log(secret);
@@ -96,7 +96,8 @@ if (!['owner', 'moved'].includes(what) || !email) {
 const origin = readAddress(process.env.DECK_ADDRESS), now = () => Date.now();
 const store = openStore(FILE);
 const token = store.together(() => {
-  if (what === 'moved') for (const table of ['passkeys', 'recovery', 'staff_sessions', 'invites']) store.run(`DELETE FROM ${table}`);
+  // Passkeys belong to the old address; passwords keep working, but links sent by email lead there.
+  if (what === 'moved') for (const table of ['passkeys', 'recovery', 'staff_sessions', 'invites', 'sign_codes', 'sign_links']) store.run(`DELETE FROM ${table}`);
   store.run('INSERT INTO log (at, what) VALUES (?, ?)', now(), what === 'moved' ? 'moved Burgut to a new address' : 'made an owner invitation');
   return makeInvite({ store, keys: createKeys(process.env.DECK_SECRET), now }, { email, role: 'owner' });
 });

@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { BlockList, isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { dirname } from 'node:path';
 
 import { readAddress } from './address.js';
@@ -27,6 +29,18 @@ const strangers = new Map(); // address → requests being read
 // Behind Caddy, which writes this header itself, the last address in it is the visitor's. Without a domain there is no
 // Caddy, and whoever reaches the port could write anything there.
 const proxied = origin.startsWith('https://');
+// Caddy also joins the networks of the apps on this server, so they can reach each other by their addresses. It says which
+// of its addresses a request came in on; visitors come in on the network Burgut shares with Caddy, apps on their own.
+const home = new BlockList();
+for (const card of Object.values(networkInterfaces()).flat()) {
+  if (card && !card.internal) home.addSubnet(card.address, Number(card.cidr.split('/')[1]), card.family === 'IPv6' ? 'ipv6' : 'ipv4');
+}
+const fromApp = (req) => {
+  const door = req.headers['x-burgut-door'];
+  if (!proxied || door === undefined) return false; // not through Caddy: the port is on this machine only
+  const at = String(door).replace(/^\[|\]$/g, '').replace(/^::ffff:(?=\d+\.)/, '');
+  return !isIP(at) || !home.check(at, isIP(at) === 6 ? 'ipv6' : 'ipv4');
+};
 const addressOf = (req) => (proxied && String(req.headers['x-forwarded-for'] ?? '').split(',').pop().trim()) || req.socket.remoteAddress;
 
 /** The JSON object of a request, or null when it is too big or not one. */
@@ -58,6 +72,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...(status === 413 ? { Connection: 'close' } : {}), ...(cookie ? { 'Set-Cookie': cookie } : {}) });
     res.end(JSON.stringify(body));
   };
+  if (fromApp(req)) return send(403, { error: 'door' });
   try {
     const page = (req.method === 'GET' || req.method === 'HEAD') && pages.get(path); // Node sends no body for HEAD
     if (page) return res.writeHead(200, page.headers).end(page.body);

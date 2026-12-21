@@ -197,7 +197,8 @@ export function createServers({ store, now, allow, origin, problems, errors, app
 
   const quiet = (row) => !!row.key && !!row.seen_at && now() - row.seen_at > SILENT_MS;
   const card = (row) => ({ id: row.id, name: row.name, joined: !!row.key, seenAt: row.seen_at, silent: quiet(row), problems: problems.of(row.id).length, report: reportOf(row), limits: limitsOf(row) });
-  const all = () => store.all('SELECT * FROM servers ORDER BY name COLLATE NOCASE, added_at').map(card);
+  /** With `s`, only the servers their role covers. */
+  const all = (s) => store.all('SELECT * FROM servers ORDER BY name COLLATE NOCASE, added_at').filter((row) => !s || s.may('servers', 'read', { server: row.id }) || s.may('logs', 'read', { server: row.id }) || s.may('apps', 'add', { newApp: row.id })).map(card);
 
   function history({ id, range }) {
     const r = rangeOf(range, now());
@@ -314,19 +315,19 @@ export function createServers({ store, now, allow, origin, problems, errors, app
     knows: (auth) => !!byKey(auth),
     tidy: () => { tidyHistory(store, 'readings', now()); tidyHistory(store, 'service_readings', now()); names.clear(); },
     routes: {
-      servers: { who: 'all', run: () => ok({ servers: all() }) },
-      server: { who: 'all', run: ({ id }, s) => { const row = find(id); return row ? ok({ ...card(row), list: problems.of(row.id).map((p) => ({ text: s.role === 'owner' ? p.text : p.plain ?? p.text, since: p.since })) }) : no(404, 'gone'); } },
+      servers: { who: 'all', run: (_, s) => ok({ servers: all(s) }) },
+      server: { who: 'all', run: ({ id }, s) => { const row = find(id); return row ? ok({ ...card(row), list: problems.of(row.id).map((p) => ({ text: s.may('logs', 'read', { server: row.id }) ? p.text : p.plain ?? p.text, since: p.since })) }) : no(404, 'gone'); } },
       'server/history': { who: 'all', run: history },
       service: { who: 'all', run: service },
       'service/history': { who: 'all', run: serviceHistory },
-      'server/logs': { who: 'owner', run: act('logs', 'read the log of') },
-      'server/restart': { who: 'owner', fresh: true, run: act('restart', 'restarted') },
-      'server/forget': { who: 'owner', run: forget },
-      'servers/add': { who: 'owner', fresh: true, run: add },
-      'logs/search': { who: 'owner', run: search },
-      'servers/limits': { who: 'owner', run: limit },
-      'servers/rename': { who: 'owner', run: rename },
-      'servers/remove': { who: 'owner', fresh: true, run: remove },
+      'server/logs': { who: 'all', run: act('logs', 'read the log of') },
+      'server/restart': { who: 'all', fresh: true, run: act('restart', 'restarted') },
+      'server/forget': { who: 'all', run: forget },
+      'servers/add': { who: 'all', fresh: true, run: add },
+      'logs/search': { who: 'all', run: search },
+      'servers/limits': { who: 'all', run: limit },
+      'servers/rename': { who: 'all', run: rename },
+      'servers/remove': { who: 'all', fresh: true, run: remove },
     },
   };
 }

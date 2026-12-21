@@ -23,6 +23,6 @@ Whoever gets into Burgut as an owner also gets that server. Leave it off where y
 | Command | What it does |
 |---|---|
 | `sudo burgut owner you@example.com` | A link to come in as an owner, also when every passkey is lost. |
-| `sudo burgut address deck.example.com you@example.com` | Moves Burgut to another address. Passkeys belong to one address, so it gives you a link to make a new one. Invite the others again. |
+| `sudo burgut address deck.example.com you@example.com` | Moves Burgut to another address. Passkeys belong to one address, so it gives you a link to make a new one. People with a password still sign in with it; invite the others again. |
 | `sudo burgut update` | Takes the newest release from GitHub after checking its SHA-256 sum. |
 | `sudo burgut status`, `sudo burgut log` | What runs, and its last lines. |

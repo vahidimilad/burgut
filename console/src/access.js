@@ -1,12 +1,15 @@
 /**
- * Who may do what. People sign in with a passkey only. Every request is checked here: that it comes from
- * Burgut's own page, the session, the role, and for serious actions a passkey used in the last minutes.
+ * Who may do what. People sign in with a passkey, or when Burgut can send email, with a password and an emailed code
+ * (signin.js). Every request is checked here: that it comes from Burgut's own page, the session, the role, and for
+ * serious actions a passkey, or a password and code, used in the last minutes.
  */
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 
 import { no, ok } from './answers.js';
 import { hash, random } from './crypto.js';
 import { cleanEmail } from './limits.js';
+import { NEEDS } from './roles.js';
+import { createSignin } from './signin.js';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 const IDLE_MS = 30 * MINUTE, LONGEST_MS = 12 * HOUR, FRESH_MS = 5 * MINUTE, INVITE_MS = 48 * HOUR, LOG_MS = 365 * DAY;
@@ -41,10 +44,11 @@ export function keepOut(s, live) {
   const removed = s.all('SELECT * FROM staff WHERE gone = 0').filter((p) => gone.has(p.id));
   s.together(() => {
     for (const p of removed) s.run('UPDATE staff SET gone = 1 WHERE id = ?', p.id);
-    for (const table of ['passkeys', 'recovery']) s.run(`DELETE FROM ${table} WHERE staff IN (SELECT id FROM staff WHERE gone = 1)`);
+    for (const table of ['passkeys', 'recovery', 'sign_codes', 'sign_links']) s.run(`DELETE FROM ${table} WHERE staff IN (SELECT id FROM staff WHERE gone = 1)`);
+    s.run('UPDATE staff SET password = NULL WHERE gone = 1');
     if (removed.length) s.run('INSERT INTO log (at, what) VALUES (?, ?)', Date.now(), `kept ${removed.length} removed ${removed.length === 1 ? 'person' : 'people'} out after a restore`);
   });
-  const staff = s.all("SELECT s.*, (SELECT count(*) FROM passkeys WHERE staff = s.id) keys FROM staff s WHERE gone = 0 ORDER BY role = 'owner' DESC, added_at");
+  const staff = s.all("SELECT s.*, (SELECT count(*) FROM passkeys WHERE staff = s.id) keys, (SELECT name FROM roles WHERE id = s.role) role_name FROM staff s WHERE gone = 0 ORDER BY role = 'owner' DESC, added_at");
   return { staff, removed };
 }
 
@@ -58,7 +62,8 @@ const recoveryCode = () => {
 const plainCode = (text) => (typeof text === 'string' ? text : '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 /** `tell(subject, text)` emails the owners. `more` are the routes of the other parts, with the same rules. */
-export function createAccess({ store, keys, now, origin, allow, nonces, tell, more }) {
+/** `mail` is { ready(), send(to, subject, text) }. */
+export function createAccess({ store, keys, now, origin, allow, nonces, tell, roles, mail, more }) {
   const rpID = new URL(origin).hostname;
   const staffEmail = (s) => keys.open(s.email, `staff:${s.id}`);
   const nameOf = (id) => {
@@ -117,7 +122,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
   }
   function session(header, quiet) {
     const key = new RegExp(`(?:^|;\\s*)${COOKIE}=([\\w-]{43})(?:;|$)`).exec(header ?? '')?.[1];
-    const s = key && store.get('SELECT x.*, s.role, s.email FROM staff_sessions x JOIN staff s ON s.id = x.staff WHERE x.id = ? AND s.gone = 0', hash(key));
+    const s = key && store.get('SELECT x.*, s.role, s.email, s.email_find, s.alarms, s.password IS NOT NULL has_password FROM staff_sessions x JOIN staff s ON s.id = x.staff WHERE x.id = ? AND s.gone = 0', hash(key));
     if (!s) return null;
     if (now() - s.used_at > IDLE_MS || now() - s.made_at > LONGEST_MS) {
       store.run('DELETE FROM staff_sessions WHERE id = ?', s.id);
@@ -125,10 +130,19 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     }
     // A page left open asks by itself ("quiet"); that does not count as someone being there.
     if (!quiet) store.run('UPDATE staff_sessions SET used_at = ? WHERE id = ?', now(), s.id);
-    return s;
+    const grant = roles.grant(s.role);
+    return { ...s, owner: grant.owner, grant, may: (area, act, where) => roles.may(grant, area, act, where) };
   }
   const myEmail = (s) => keys.open(s.email, `staff:${s.staff}`);
-  const me = (_, s) => ok({ email: myEmail(s), role: s.role, limited: !!s.limited });
+  const me = (_, s) => ok({
+    email: myEmail(s), role: s.role, limited: !!s.limited, roleName: roles.nameOf(s.role), rights: s.grant.rights, servers: s.grant.servers, apps: s.grant.apps, alarms: !!s.alarms,
+    password: !!s.has_password, passkeys: store.get('SELECT count(*) n FROM passkeys WHERE staff = ?', s.staff).n, mail: mail.ready(),
+  });
+  /** Every way in ends for this person: passkeys, recovery codes, sessions, the password, and codes and links by email. */
+  const clear = (staff) => {
+    for (const table of ['passkeys', 'recovery', 'staff_sessions', 'sign_codes', 'sign_links']) store.run(`DELETE FROM ${table} WHERE staff = ?`, staff);
+    store.run('UPDATE staff SET password = NULL WHERE id = ?', staff);
+  };
 
   // ---- Before signing in ----
 
@@ -156,7 +170,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     const i = invited(token);
     if (!i) return no(410, 'invite');
     const known = store.get('SELECT * FROM staff WHERE email_find = ?', i.email_find);
-    return ok({ email: i.plain, role: i.role, options: await askNewPasskey(`invite ${i.token}`, known?.id ?? random(16), i.plain) });
+    return ok({ email: i.plain, role: i.role, roleName: roles.nameOf(i.role), password: mail.ready(), options: await askNewPasskey(`invite ${i.token}`, known?.id ?? random(16), i.plain) });
   }
   function newCodes(staff) {
     store.run('DELETE FROM recovery WHERE staff = ?', staff);
@@ -169,6 +183,10 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     if (!before) return no(410, 'invite');
     const credential = await readNewPasskey(`invite ${before.token}`, response);
     if (!credential) return no(400, 'passkey');
+    return join(token, (id) => savePasskey(id, credential, label));
+  }
+  /** Takes the invitation and lets the person in; `way(id)` saves their passkey or password. */
+  function join(token, way) {
     return store.together(() => {
       const i = invited(token); // again: another request may have used it meanwhile
       if (!i) return no(410, 'invite');
@@ -176,11 +194,11 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
       const known = store.get('SELECT * FROM staff WHERE email_find = ?', i.email_find);
       const id = known?.id ?? random(16);
       if (known) {
-        // Someone who lost their passkeys: whoever holds the old ones is out.
-        for (const table of ['passkeys', 'recovery', 'staff_sessions']) store.run(`DELETE FROM ${table} WHERE staff = ?`, id);
+        // Someone who lost their way in: whoever holds the old passkeys or password is out.
+        clear(id);
         store.run('UPDATE staff SET gone = 0, role = ? WHERE id = ?', i.role, id);
       } else store.run('INSERT INTO staff (id, email_find, email, role, added_at) VALUES (?, ?, ?, ?, ?)', id, i.email_find, keys.seal(i.plain, `staff:${id}`), i.role, now());
-      savePasskey(id, credential, label);
+      way(id);
       note(id, 'joined with an invitation');
       return { ...ok({ ok: true, codes: i.role === 'owner' ? newCodes(id) : [] }), cookie: start(id) };
     });
@@ -188,34 +206,65 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
 
   // ---- The team, and one's own sign-in ----
 
-  const team = () => ok({
-    staff: store.all('SELECT s.*, (SELECT count(*) FROM passkeys WHERE staff = s.id) keys FROM staff s WHERE gone = 0 ORDER BY added_at').map((s) => ({ id: s.id, email: staffEmail(s), role: s.role, addedAt: s.added_at, passkeys: s.keys })),
-    invites: store.all('SELECT * FROM invites WHERE at > ? ORDER BY at', now() - INVITE_MS).map((i) => ({ id: i.token, email: keys.open(i.email, 'invite'), role: i.role, until: i.at + INVITE_MS })),
+  /** Whether `s` may give or take away this role: not more than they hold, and only owners make or touch owners. */
+  const mine = (role, s) => roles.within(roles.grant(role), s.grant);
+  const team = (_, s) => ok({
+    staff: store.all('SELECT s.*, (SELECT count(*) FROM passkeys WHERE staff = s.id) keys FROM staff s WHERE gone = 0 ORDER BY added_at').map((p) => ({ id: p.id, email: staffEmail(p), role: p.role, roleName: roles.nameOf(p.role), addedAt: p.added_at, passkeys: p.keys, password: !!p.password, mine: p.id !== s.staff && mine(p.role, s) })),
+    invites: store.all('SELECT * FROM invites WHERE at > ? ORDER BY at', now() - INVITE_MS).map((i) => ({ id: i.token, email: keys.open(i.email, 'invite'), role: i.role, roleName: roles.nameOf(i.role), until: i.at + INVITE_MS, mine: mine(i.role, s) })),
     log: store.all('SELECT * FROM log ORDER BY id DESC LIMIT 100').map((l) => ({ id: l.id, at: l.at, who: l.staff ? nameOf(l.staff) : 'On the server', what: l.what, where: l.about && store.get('SELECT name FROM servers WHERE id = ? UNION ALL SELECT name FROM sites WHERE id = ? UNION ALL SELECT s.name FROM apps a JOIN servers s ON s.id = a.server WHERE a.id = ?', l.about, l.about, l.about)?.name })),
   });
   function invite({ email: typed, role }, s) {
     const email = cleanEmail(typed);
     if (!email) return no(400, 'email');
-    if (!['owner', 'viewer'].includes(role)) return no(400, 'role');
+    if (typeof role !== 'string' || !roles.exists(role)) return no(400, 'role');
+    if (!mine(role, s)) return no(403, 'more_than_yours');
     if (store.get('SELECT 1 x FROM staff WHERE email_find = ? AND gone = 0', keys.keyed('staff', email))) return no(409, 'member');
     const token = store.together(() => makeInvite({ store, keys, now }, { email, role, by: s.staff }));
-    note(s.staff, role === 'owner' ? 'invited an owner' : 'invited a viewer');
+    note(s.staff, role === 'owner' ? 'invited an owner' : `invited someone as ${roles.nameOf(role)}`);
     return ok({ link: `${origin}/#invite=${token}` });
   }
   function uninvite({ id }, s) {
-    if (!store.run('DELETE FROM invites WHERE token = ?', String(id))) return no(404, 'gone');
+    const i = store.get('SELECT * FROM invites WHERE token = ?', String(id));
+    if (!i) return no(404, 'gone');
+    if (!mine(i.role, s)) return no(403, 'more_than_yours');
+    store.run('DELETE FROM invites WHERE token = ?', i.token);
     note(s.staff, 'took back an invitation');
     return ok();
   }
   function dismiss({ id }, s) {
     if (id === s.staff) return no(409, 'yourself');
+    const p = store.get('SELECT * FROM staff WHERE id = ? AND gone = 0', String(id));
+    if (!p) return no(404, 'gone');
+    if (!mine(p.role, s)) return no(403, 'more_than_yours');
     return store.together(() => {
       if (!store.run('UPDATE staff SET gone = 1 WHERE id = ? AND gone = 0', String(id))) return no(404, 'gone');
-      for (const table of ['passkeys', 'recovery', 'staff_sessions']) store.run(`DELETE FROM ${table} WHERE staff = ?`, String(id));
+      clear(String(id));
       store.run('DELETE FROM invites WHERE by = ?', String(id)); // no way back through an invitation made earlier
       note(s.staff, 'removed someone from the team', String(id));
       return ok();
     });
+  }
+
+  /** Gives someone another role. Owners stay owners: to change that, remove them and invite them again. */
+  function setRole({ id, role }, s) {
+    if (id === s.staff) return no(409, 'yourself');
+    const p = store.get('SELECT * FROM staff WHERE id = ? AND gone = 0', String(id));
+    if (!p) return no(404, 'gone');
+    if (p.role === 'owner' || role === 'owner') return no(409, 'owner');
+    if (typeof role !== 'string' || !roles.exists(role)) return no(400, 'role');
+    if (!mine(p.role, s) || !mine(role, s)) return no(403, 'more_than_yours');
+    if (p.role === role) return ok();
+    store.together(() => {
+      store.run('UPDATE staff SET role = ? WHERE id = ?', role, p.id);
+      note(s.staff, `gave someone the role ${roles.nameOf(role)}`, p.id);
+    });
+    return ok();
+  }
+  function alarms({ on }, s) {
+    if (typeof on !== 'boolean') return no(400, 'alarms');
+    store.run('UPDATE staff SET alarms = ? WHERE id = ?', on ? 1 : 0, s.staff);
+    note(s.staff, on ? 'turned alarm emails on' : 'turned alarm emails off');
+    return ok();
   }
 
   const myKeys = (_, s) => ok({
@@ -235,7 +284,7 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     });
   }
   function dropKey({ id }, s) {
-    if (store.get('SELECT count(*) n FROM passkeys WHERE staff = ?', s.staff).n < 2) return no(409, 'last_passkey');
+    if (store.get('SELECT count(*) n FROM passkeys WHERE staff = ?', s.staff).n < 2 && !s.has_password) return no(409, 'last_passkey');
     if (!store.run('DELETE FROM passkeys WHERE id = ? AND staff = ?', String(id), s.staff)) return no(404, 'gone');
     // A passkey is often removed because its device was lost: whoever is signed in elsewhere is out.
     store.run('DELETE FROM staff_sessions WHERE staff = ? AND id <> ?', s.staff, s.id);
@@ -265,12 +314,18 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     return r;
   };
 
+  const signin = createSignin({
+    store, keys, now, origin, allow, mail, note, start, staffEmail, clear, mine: (role, s) => mine(role, s),
+    makeInvite: (what) => makeInvite({ store, keys, now }, what),
+  });
   const OPEN = {
-    'login/start': async () => ok({ options: await askPasskey('login') }),
+    'login/start': async () => ok({ options: await askPasskey('login'), password: mail.ready() }),
     login: enter,
     recover,
     'invite/start': inviteStart,
     invite: inviteTake,
+    'invite/password': signin.joinWith(invited, join),
+    ...signin.OPEN,
   };
   /** who: "limited" also after a recovery code, "all" staff, "owner". fresh: a passkey in the last five minutes. */
   const ROUTES = {
@@ -283,24 +338,34 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     'again/start': { who: 'all', run: async (_, s) => ok({ options: await askPasskey(`again ${s.id}`) }) },
     again: { who: 'all', run: again },
     'leave-all': { who: 'all', run: leave(true) },
+    'me/alarms': { who: 'all', run: alarms },
     codes: { who: 'owner', fresh: true, run: logged((_, s) => ok({ codes: store.together(() => newCodes(s.staff)) }), 'made new recovery codes') },
-    team: { who: 'owner', run: team },
-    'team/invite': { who: 'owner', fresh: true, run: invite },
-    'team/uninvite': { who: 'owner', run: uninvite },
-    'team/remove': { who: 'owner', fresh: true, run: dismiss },
+    team: { who: 'all', run: team },
+    'team/invite': { who: 'all', fresh: true, run: invite },
+    'team/uninvite': { who: 'all', run: uninvite },
+    'team/remove': { who: 'all', fresh: true, run: dismiss },
+    'team/role': { who: 'all', fresh: true, run: setRole },
+    ...signin.ROUTES,
+    ...roles.routes,
     ...more,
   };
 
   /** `path` is what comes after /api/. */
   async function handle({ path, from, cookies, body, net }) {
     if (from !== origin) return no(403, 'origin');
-    if (Object.hasOwn(OPEN, path)) return allow(`open ${net}`, 30, 10 * MINUTE) ? OPEN[path](body) : no(429, 'wait');
+    if (Object.hasOwn(OPEN, path)) return allow(`open ${net}`, 30, 10 * MINUTE) ? OPEN[path](body, net) : no(429, 'wait');
     if (!Object.hasOwn(ROUTES, path)) return no(404, 'not_found');
     const route = ROUTES[path];
     const s = session(cookies, body.quiet === true || route.quiet === true);
     if (!s) return no(401, 'signed_out');
     if (s.limited && route.who !== 'limited') return no(403, 'add_passkey');
-    if (route.who === 'owner' && s.role !== 'owner') return no(403, 'role');
+    const need = Object.hasOwn(NEEDS, path) ? NEEDS[path](body) : null;
+    if (need) {
+      const any = Array.isArray(need[0]) ? need : [need];
+      // First whether the area and act are theirs at all; then whether the place is: one outside it is not shown to exist.
+      if (!any.some(([area, act]) => s.may(area, act))) return no(403, 'role');
+      if (!any.some(([area, act, where]) => s.may(area, act, where))) return no(404, 'gone');
+    } else if (route.who === 'owner' && !s.owner) return no(403, 'role');
     if (route.fresh && !s.limited && now() - s.fresh_at > FRESH_MS) return no(403, 'fresh');
     return route.run(body, s);
   }
@@ -309,13 +374,26 @@ export function createAccess({ store, keys, now, origin, allow, nonces, tell, mo
     const t = now();
     store.run('DELETE FROM staff_sessions WHERE used_at < ? OR made_at < ?', t - IDLE_MS, t - LONGEST_MS);
     store.run('DELETE FROM invites WHERE at < ?', t - INVITE_MS);
+    store.run('DELETE FROM sign_codes WHERE at < ?', t - HOUR);
+    store.run('DELETE FROM sign_links WHERE at < ?', t - DAY);
     store.run('DELETE FROM log WHERE at < ?', t - LOG_MS);
     store.run('DELETE FROM staff WHERE gone = 1 AND id NOT IN (SELECT staff FROM log WHERE staff IS NOT NULL)');
   }
   const owners = () => store.all("SELECT * FROM staff WHERE gone = 0 AND role = 'owner'").map(staffEmail);
+  /** Who gets an alarm about `about` (a server, website or app id, or "burgut" for Burgut itself) from `area`. */
+  function recipients({ area, about }) {
+    const kind = store.get("SELECT 'server' k FROM servers WHERE id = ? UNION ALL SELECT 'site' FROM sites WHERE id = ? UNION ALL SELECT 'app' FROM apps WHERE id = ?", about, about, about)?.k;
+    const [a, where] = about === 'burgut' ? ['settings', null] : kind === 'server' ? [area, { server: about }] : kind === 'app' ? [area === 'alarms' ? 'apps' : area, { app: about }] : ['alarms', null];
+    return store.all('SELECT * FROM staff WHERE gone = 0 AND alarms = 1').filter((p) => roles.may(roles.grant(p.role), a, 'read', where)).map(staffEmail);
+  }
   const known = (path) => Object.hasOwn(OPEN, path) || Object.hasOwn(ROUTES, path);
   /** Without counting as someone being there. */
   const isOwner = (cookies) => session(cookies, true)?.role === 'owner';
+  /** Whether the step may be big: only for who may do it. */
+  const mayBig = (cookies, path) => {
+    const s = session(cookies, true), need = s && Object.hasOwn(NEEDS, path) ? NEEDS[path]({}) : null;
+    return !!s && (s.owner || (!!need && !Array.isArray(need[0]) && (s.may(need[0], 'add') || s.may(need[0], 'edit'))));
+  };
   const isStaff = (cookies) => !!session(cookies, true);
-  return { handle, tidy, known, isOwner, isStaff, owners, note, logged, askPasskey, provePasskey, myEmail };
+  return { handle, tidy, known, isOwner, isStaff, mayBig, owners, recipients, note, logged, askPasskey, provePasskey, myEmail };
 }

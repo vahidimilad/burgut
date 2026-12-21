@@ -22,7 +22,8 @@ test('an invitation works once, and a sign-in answer too', async () => {
   const t = await make();
   const { ask, passkey, codes, token } = await t.join('owner@example.com', 'owner');
   assert.equal(codes.length, 8);
-  assert.deepEqual((await ask('me')).body, { email: 'owner@example.com', role: 'owner', limited: false });
+  const mine = (await ask('me')).body;
+  assert.deepEqual({ email: mine.email, role: mine.role, limited: mine.limited, roleName: mine.roleName, servers: mine.servers }, { email: 'owner@example.com', role: 'owner', limited: false, roleName: 'Owner', servers: 'all' });
   assert.equal((await t.browser()('invite/start', { token })).status, 410);
   const b = t.browser(), answer = passkey.use((await b('login/start')).body.options);
   const r = await b('login', { response: answer });

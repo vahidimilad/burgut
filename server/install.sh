@@ -24,6 +24,7 @@ umask 077
 grep -q '^DECK_SECRET=.' .env 2>/dev/null || echo "DECK_SECRET=$(head -c 32 /dev/urandom | base64)" >> .env
 write_address "$new"
 docker compose up -d --build --wait || { sed -i '/^DECK_ADDRESS=/d' .env; echo "Burgut did not start. Fix what is written above and run this again."; exit 1; }
+mkdir -p /var/lib/burgut; cp Caddyfile /var/lib/burgut/Caddyfile.used # what Caddy started with
 chmod 755 burgut; ln -sf "$PWD/burgut" /usr/local/bin/burgut
 echo
 burgut owner "$2"
